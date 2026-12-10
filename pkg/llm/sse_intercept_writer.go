@@ -31,6 +31,16 @@ func WithSSEBatchValidator(validate func(raw []byte, events []SSEEvent) error) S
 	}
 }
 
+// WithEventObserver registers a callback invoked for each parsed SSE event
+// after usage and content length are observed.
+func WithEventObserver(fn func(SSEEvent)) SSEOption {
+	return func(w *SSEInterceptWriter) {
+		if fn != nil {
+			w.eventObserver = fn
+		}
+	}
+}
+
 // SSEInterceptWriter transparently wraps http.ResponseWriter.
 // Records TTFT (time to first byte), feeds all bytes into SSEParser,
 // and fills gctx token counts when usage data arrives.
@@ -41,6 +51,7 @@ type SSEInterceptWriter struct {
 	firstByte      bool
 	tokenExtractor usage.Decoder
 	validateBatch  func([]byte, []SSEEvent) error
+	eventObserver  func(SSEEvent)
 }
 
 // NewSSEInterceptWriter creates a writer that intercepts SSE frames.
@@ -79,6 +90,9 @@ func (w *SSEInterceptWriter) Write(p []byte) (int, error) {
 		if w.gctx.SelectedEndpoint != nil {
 			protocol = w.gctx.SelectedEndpoint.ProviderProtocol
 		}
+		if protocol == "" && (w.gctx.RequestType == core.RequestTypeGeminiInteractions || w.gctx.RequestType == core.RequestTypeGeminiGenerateContent) {
+			protocol = string(core.ProtocolGemini)
+		}
 		w.gctx.TransmittedChars += ExtractContentLength(protocol, ev.Data)
 
 		// Native Anthropic Messages passthrough: mark completion when message_stop is seen
@@ -88,6 +102,10 @@ func (w *SSEInterceptWriter) Write(p []byte) (int, error) {
 				w.gctx.Tags = make(map[string]string)
 			}
 			w.gctx.Tags["message_stop_sent"] = "true"
+		}
+
+		if w.eventObserver != nil {
+			w.eventObserver(ev)
 		}
 	}
 

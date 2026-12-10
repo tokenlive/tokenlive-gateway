@@ -1,9 +1,21 @@
 package core
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"time"
 )
+
+// HashUpstreamKey returns the lowercase SHA-256 hex digest of apiKey,
+// or "" when apiKey is empty.
+func HashUpstreamKey(apiKey string) string {
+	if apiKey == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(apiKey))
+	return hex.EncodeToString(sum[:])
+}
 
 // RequestType is a request-type enum.
 type RequestType string
@@ -15,6 +27,7 @@ const (
 	RequestTypeResponses             RequestType = "responses"
 	RequestTypeMessages              RequestType = "messages"
 	RequestTypeGeminiGenerateContent RequestType = "gemini_generate_content"
+	RequestTypeGeminiInteractions    RequestType = "gemini_interactions"
 )
 
 // Endpoint is the gateway-layer endpoint view.
@@ -78,6 +91,11 @@ func (ep *Endpoint) SupportsRequestType(rt RequestType) bool {
 		return true
 	}
 
+	// Endpoints declaring gemini_generate_content support gemini_interactions by default.
+	if ep.Protocol() == ProtocolGemini && ep.declaresRequestType(RequestTypeGeminiGenerateContent) && rt == RequestTypeGeminiInteractions {
+		return true
+	}
+
 	return false
 }
 
@@ -101,7 +119,7 @@ func (ep *Endpoint) protocolSupportsRequestType(rt RequestType) bool {
 		// responses is served by the anthropicResponsesInvoker protocol translation.
 		return rt == RequestTypeMessages || rt == RequestTypeResponses
 	case ProtocolGemini:
-		return rt == RequestTypeGeminiGenerateContent
+		return rt == RequestTypeGeminiGenerateContent || rt == RequestTypeGeminiInteractions
 	case ProtocolJoyCode:
 		switch rt {
 		case RequestTypeChatCompletion, RequestTypeResponses, RequestTypeMessages:

@@ -18,8 +18,11 @@ import (
 // It does NOT close resp.Body — the caller owns the body's lifecycle (typically a
 // `defer resp.Body.Close()` that also covers the non-streaming path). Used by providers whose
 // upstream protocol matches the client protocol (Anthropic, Gemini).
-func PassthroughStream(gctx *core.GatewayContext, resp *http.Response, extractor usage.Decoder) error {
-	writer := NewSSEInterceptWriter(gctx, WithTokenExtractor(extractor))
+func PassthroughStream(gctx *core.GatewayContext, resp *http.Response, extractor usage.Decoder, opts ...SSEOption) error {
+	writerOpts := make([]SSEOption, 0, 1+len(opts))
+	writerOpts = append(writerOpts, WithTokenExtractor(extractor))
+	writerOpts = append(writerOpts, opts...)
+	writer := NewSSEInterceptWriter(gctx, writerOpts...)
 	writer.Header().Set("Content-Type", "text/event-stream")
 	writer.Header().Set("Cache-Control", "no-cache")
 	writer.Header().Set("Connection", "keep-alive")

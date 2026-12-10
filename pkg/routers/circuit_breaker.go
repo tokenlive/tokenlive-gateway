@@ -129,8 +129,9 @@ func (r *CircuitBreakerRouter) Route(gctx *core.GatewayContext, endpoints []*cor
 			continue
 		}
 
-		// Instance policy with valid outlier_max_percent.
-		if hasInstancePolicy && maxPercent > 0 {
+		// Pinned requests cannot fail over to peer endpoints, so they must always
+		// honor OPEN breakers rather than releasing them under outlier_max_percent.
+		if hasInstancePolicy && maxPercent > 0 && !(gctx != nil && gctx.PinEndpointRequired) {
 			totalInGroup := len(groupEPs)
 			maxAllowed := totalInGroup * maxPercent / 100
 			if maxAllowed == 0 && totalInGroup > 1 {

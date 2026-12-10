@@ -57,7 +57,7 @@ func (s *ApiKeyService) ValidateKey(ctx context.Context, apiKey string) (*ApiKey
 	// 2. 动态回源：通过统一的 provider 获取 API Key 详情
 	item, err := s.provider.GetApiKey(ctx, apiKey)
 	if err != nil {
-		s.logger.Logger.Error("failed to query api key from provider", zap.Error(err), zap.String("key", apiKey[:8]+"..."))
+		s.logger.Logger.Error("failed to query api key from provider", zap.Error(err), zap.String("key", redactAPIKey(apiKey)))
 		// 写入负向缓存，防止穿透
 		errMsg := "invalid API key"
 		s.cache.AddInvalid(apiKey, errMsg)
@@ -154,7 +154,7 @@ func (s *ApiKeyService) DeductCredits(ctx context.Context, apiKey string, credit
 	if err != nil {
 		s.logger.Logger.Error("failed to deduct credits via provider",
 			zap.Error(err),
-			zap.String("api_key", apiKey[:8]+"..."),
+			zap.String("api_key", redactAPIKey(apiKey)),
 			zap.Int64("credits", credits))
 		return 0, err
 	}
@@ -175,4 +175,11 @@ func (s *ApiKeyService) PurgeCache() {
 	if s.cache != nil {
 		s.cache.Purge()
 	}
+}
+
+func redactAPIKey(apiKey string) string {
+	if len(apiKey) <= 8 {
+		return "***"
+	}
+	return apiKey[:8] + "..."
 }

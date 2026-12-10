@@ -156,3 +156,121 @@ func TestGeminiTokenExtractor_WithCachedContent(t *testing.T) {
 		t.Errorf("expected (100, 20, 60, 0), got (%d, %d, %d, %d)", in, out, cached, cc)
 	}
 }
+
+func TestGeminiInteractions_TopLevelAndNestedSSE(t *testing.T) {
+	t.Run("non-stream top-level usage combines tool_use and thought tokens", func(t *testing.T) {
+		data := `{"id":"v1_1","status":"completed","usage":{"total_input_tokens":11,"total_tool_use_tokens":4,"total_output_tokens":90,"total_thought_tokens":245,"total_cached_tokens":6,"total_tokens":350}}`
+		obs := usage.GeminiInteractions(data)
+		if obs.IsZero() {
+			t.Fatal("expected non-zero observation for top-level usage")
+		}
+		var tokens usage.Tokens
+		tokens.Observe(obs)
+		if tokens.InputTokens != 15 || tokens.OutputTokens != 335 || tokens.CachedTokens != 6 || tokens.CacheCreationTokens != 0 {
+			t.Fatalf("expected (15, 335, 6, 0), got (%d, %d, %d, %d)", tokens.InputTokens, tokens.OutputTokens, tokens.CachedTokens, tokens.CacheCreationTokens)
+		}
+	})
+
+	t.Run("nested SSE interaction.usage with zero output and thought only", func(t *testing.T) {
+		data := `{"event_type":"interaction.completed","interaction":{"id":"v1_2","status":"incomplete","usage":{"total_input_tokens":20,"total_output_tokens":0,"total_thought_tokens":18,"total_cached_tokens":5}}}`
+		obs := usage.GeminiInteractions(data)
+		if obs.IsZero() {
+			t.Fatal("expected non-zero observation for nested interaction.usage")
+		}
+		var tokens usage.Tokens
+		tokens.Observe(obs)
+		if tokens.InputTokens != 20 || tokens.OutputTokens != 18 || tokens.CachedTokens != 5 || tokens.CacheCreationTokens != 0 {
+			t.Fatalf("expected (20, 18, 5, 0), got (%d, %d, %d, %d)", tokens.InputTokens, tokens.OutputTokens, tokens.CachedTokens, tokens.CacheCreationTokens)
+		}
+	})
+
+	t.Run("top-level usage takes precedence over nested interaction.usage", func(t *testing.T) {
+		data := `{"usage":{"total_input_tokens":10,"total_output_tokens":3},"interaction":{"usage":{"total_input_tokens":99,"total_output_tokens":99}}}`
+		obs := usage.GeminiInteractions(data)
+		if obs.IsZero() {
+			t.Fatal("expected non-zero observation")
+		}
+		var tokens usage.Tokens
+		tokens.Observe(obs)
+		if tokens.InputTokens != 10 || tokens.OutputTokens != 3 {
+			t.Fatalf("expected (10, 3), got (%d, %d)", tokens.InputTokens, tokens.OutputTokens)
+		}
+	})
+
+	t.Run("partial total_tool_use_tokens only", func(t *testing.T) {
+		data := `{"usage":{"total_tool_use_tokens":7}}`
+		obs := usage.GeminiInteractions(data)
+		if obs.IsZero() {
+			t.Fatal("expected non-zero observation for tool_use only")
+		}
+		var tokens usage.Tokens
+		tokens.Observe(obs)
+		if tokens.InputTokens != 7 || tokens.OutputTokens != 0 || tokens.CachedTokens != 0 {
+			t.Fatalf("expected (7, 0, 0), got (%d, %d, %d)", tokens.InputTokens, tokens.OutputTokens, tokens.CachedTokens)
+		}
+	})
+
+	t.Run("partial total_thought_tokens only", func(t *testing.T) {
+		data := `{"interaction":{"usage":{"total_thought_tokens":12}}}`
+		obs := usage.GeminiInteractions(data)
+		if obs.IsZero() {
+			t.Fatal("expected non-zero observation for thought_tokens only")
+		}
+		var tokens usage.Tokens
+		tokens.Observe(obs)
+		if tokens.InputTokens != 0 || tokens.OutputTokens != 12 || tokens.CachedTokens != 0 {
+			t.Fatalf("expected (0, 12, 0), got (%d, %d, %d)", tokens.InputTokens, tokens.OutputTokens, tokens.CachedTokens)
+		}
+	})
+
+	t.Run("negative counts clamp to zero before summation", func(t *testing.T) {
+		data := `{"usage":{"total_input_tokens":-3,"total_tool_use_tokens":5,"total_output_tokens":-2,"total_thought_tokens":9,"total_cached_tokens":-1}}`
+		obs := usage.GeminiInteractions(data)
+		if obs.IsZero() {
+			t.Fatal("expected non-zero observation")
+		}
+		var tokens usage.Tokens
+		tokens.Observe(obs)
+		if tokens.InputTokens != 5 || tokens.OutputTokens != 9 || tokens.CachedTokens != 0 {
+			t.Fatalf("expected (5, 9, 0), got (%d, %d, %d)", tokens.InputTokens, tokens.OutputTokens, tokens.CachedTokens)
+		}
+	})
+
+	t.Run("zero or empty usage payload returns IsZero", func(t *testing.T) {
+		for _, data := range []string{
+			`{"event_type":"interaction.created","interaction":{"id":"v1_3","status":"in_progress"}}`,
+			`{"usage":{}}`,
+			`{"usage":{"total_tokens":50}}`,
+		} {
+			if obs := usage.GeminiInteractions(data); !obs.IsZero() {
+				t.Fatalf("expected IsZero() == true for %s", data)
+			}
+		}
+	})
+
+	t.Run("explicit zero usage field is not IsZero", func(t *testing.T) {
+		obs := usage.GeminiInteractions(`{"usage":{"total_input_tokens":0,"total_output_tokens":0}}`)
+		if obs.IsZero() {
+			t.Fatal("expected IsZero() == false when explicit zero fields are present")
+		}
+	})
+
+	t.Run("invalid JSON returns IsZero", func(t *testing.T) {
+		for _, data := range []string{"not-json", ""} {
+			if obs := usage.GeminiInteractions(data); !obs.IsZero() {
+				t.Fatalf("expected IsZero() == true for %q", data)
+			}
+		}
+	})
+
+	t.Run("zero placeholders in later frame do not overwrite previously observed values", func(t *testing.T) {
+		var tokens usage.Tokens
+		tokens.Observe(usage.GeminiInteractions(`{"event_type":"interaction.incomplete","interaction":{"usage":{"total_input_tokens":25,"total_output_tokens":10,"total_thought_tokens":5,"total_cached_tokens":8}}}`))
+		tokens.Observe(usage.GeminiInteractions(`{"event_type":"interaction.completed","interaction":{"usage":{"total_input_tokens":0,"total_tool_use_tokens":0,"total_output_tokens":0,"total_thought_tokens":0,"total_cached_tokens":0}}}`))
+		tokens.Observe(usage.GeminiInteractions(`{"event_type":"interaction.completed"}`))
+		tokens.Observe(usage.GeminiInteractions("not-json"))
+		if tokens.InputTokens != 25 || tokens.OutputTokens != 15 || tokens.CachedTokens != 8 || tokens.CacheCreationTokens != 0 {
+			t.Fatalf("expected (25, 15, 8, 0), got (%d, %d, %d, %d)", tokens.InputTokens, tokens.OutputTokens, tokens.CachedTokens, tokens.CacheCreationTokens)
+		}
+	})
+}

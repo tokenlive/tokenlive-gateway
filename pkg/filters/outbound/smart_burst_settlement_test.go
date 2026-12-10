@@ -112,6 +112,34 @@ func (s *failingBurstAdjustmentStore) RateLimitAdjust(ctx context.Context, key s
 	return s.StateStore.RateLimitAdjust(ctx, key, tokens, rate, capacity, window, now)
 }
 
+func (s *failingBurstAdjustmentStore) SaveInteractionBinding(ctx context.Context, binding *core.InteractionBinding, ttl time.Duration) error {
+	if s.StateStore != nil {
+		return s.StateStore.SaveInteractionBinding(ctx, binding, ttl)
+	}
+	return nil
+}
+
+func (s *failingBurstAdjustmentStore) GetInteractionBinding(ctx context.Context, interactionID string) (*core.InteractionBinding, error) {
+	if s.StateStore != nil {
+		return s.StateStore.GetInteractionBinding(ctx, interactionID)
+	}
+	return nil, nil
+}
+
+func (s *failingBurstAdjustmentStore) DeleteInteractionBinding(ctx context.Context, interactionID string) error {
+	if s.StateStore != nil {
+		return s.StateStore.DeleteInteractionBinding(ctx, interactionID)
+	}
+	return nil
+}
+
+func (s *failingBurstAdjustmentStore) ClaimInteractionUsageSettlement(ctx context.Context, interactionID string, ttl time.Duration) (bool, error) {
+	if s.StateStore != nil {
+		return s.StateStore.ClaimInteractionUsageSettlement(ctx, interactionID, ttl)
+	}
+	return false, nil
+}
+
 func TestSmartBurstSettlementRetriesOnlyUnsatisfiedReservations(t *testing.T) {
 	ss := &failingBurstAdjustmentStore{StateStore: store.NewMemoryStateStore(), failKey: "second"}
 	t.Cleanup(func() { require.NoError(t, ss.Close()) })

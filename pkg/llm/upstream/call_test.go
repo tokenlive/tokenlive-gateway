@@ -530,3 +530,87 @@ func (b *trackingReadCloser) Close() error {
 	}
 	return nil
 }
+
+func TestCall_MethodGetAndDeleteOmitBody(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		reqMethod      string
+		body           []byte
+		wantMethod     string
+		wantNilBody    bool
+		wantBodyString string
+	}{
+		{
+			name:        "GET with empty body passes nil body",
+			reqMethod:   http.MethodGet,
+			wantMethod:  http.MethodGet,
+			wantNilBody: true,
+		},
+		{
+			name:        "DELETE with empty body passes nil body",
+			reqMethod:   http.MethodDelete,
+			wantMethod:  http.MethodDelete,
+			wantNilBody: true,
+		},
+		{
+			name:           "empty method defaults to POST",
+			reqMethod:      "",
+			body:           []byte(`{"hello":"world"}`),
+			wantMethod:     http.MethodPost,
+			wantBodyString: `{"hello":"world"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sawMethod string
+			var sawNilBody bool
+			var sawContentLength int64
+			var sawBody string
+
+			client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				sawMethod = r.Method
+				sawNilBody = r.Body == nil
+				sawContentLength = r.ContentLength
+				if r.Body != nil {
+					b, err := io.ReadAll(r.Body)
+					if err != nil {
+						return nil, err
+					}
+					sawBody = string(b)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{}`)),
+					Request:    r,
+				}, nil
+			})}
+
+			resp, err := Call(newGctx(false), Request{
+				Client: client,
+				Method: tc.reqMethod,
+				URL:    "http://upstream.test/interactions",
+				Body:   tc.body,
+				Header: make(http.Header),
+			})
+			if err != nil {
+				t.Fatalf("Call: %v", err)
+			}
+			defer resp.Body.Close()
+
+			if sawMethod != tc.wantMethod {
+				t.Fatalf("method = %q, want %q", sawMethod, tc.wantMethod)
+			}
+			if tc.wantNilBody {
+				if !sawNilBody {
+					t.Fatal("expected nil request body for bodyless GET/DELETE")
+				}
+				if sawContentLength != 0 {
+					t.Fatalf("ContentLength = %d, want 0", sawContentLength)
+				}
+			}
+			if sawBody != tc.wantBodyString {
+				t.Fatalf("body = %q, want %q", sawBody, tc.wantBodyString)
+			}
+		})
+	}
+}

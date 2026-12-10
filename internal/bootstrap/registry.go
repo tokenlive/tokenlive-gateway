@@ -61,6 +61,9 @@ func setupEngineRegistry(engine *core.Engine, lifetime *gatewayLifetime, deps re
 	engine.SetAliasService(aliasService)
 
 	// Register Router factories.
+	engine.RegisterRouterFactory("pinned_endpoint", func(cfg core.RouterConfig, _ core.StateStore, _ *zap.Logger) core.Router {
+		return routers.NewPinnedEndpointRouter()
+	})
 	engine.RegisterRouterFactory("capability", func(cfg core.RouterConfig, _ core.StateStore, _ *zap.Logger) core.Router {
 		return &routers.CapabilityRouter{}
 	})

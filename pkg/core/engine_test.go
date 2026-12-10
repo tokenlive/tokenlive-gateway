@@ -19,6 +19,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // ===== 测试辅助 mock =====
@@ -161,6 +162,10 @@ func TestResolveRequestType(t *testing.T) {
 		{"/v1/responses", RequestTypeResponses},
 		{"/v1beta/models/gemini-2.5-flash:generateContent", RequestTypeGeminiGenerateContent},
 		{"/v1beta/models/gemini-2.5-flash:streamGenerateContent", RequestTypeGeminiGenerateContent},
+		{"/v1/interactions", RequestTypeGeminiInteractions},
+		{"/v1beta/interactions", RequestTypeGeminiInteractions},
+		{"/v1beta/interactions/int_1", RequestTypeGeminiInteractions},
+		{"/v1beta/interactions/int_1/cancel", RequestTypeGeminiInteractions},
 		{"/unknown/path", RequestTypeChatCompletion}, // default
 		{"", RequestTypeChatCompletion},              // empty path -> default
 	}
@@ -1998,4 +2003,1066 @@ func TestInspectDynamicFallbackOnlyWhenNoAvailableEndpoint(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, 1, invokerCalls["model-a"])
 	assert.Equal(t, 1, invokerCalls["model-b"])
+}
+
+func TestParseRequest_GeminiInteractionsLifecycle(t *testing.T) {
+	e := &Engine{}
+
+	t.Run("POST /v1/interactions create with x-goog-api-key", func(t *testing.T) {
+		body := `{"model":"gemini-2.5-flash","input":"hi","stream":true,"previous_interaction_id":"int_0","store":false,"background":false}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/interactions", strings.NewReader(body))
+		req.Header.Set("x-goog-api-key", "goog-secret")
+		gctx := AcquireContext(httptest.NewRecorder(), req)
+		defer ReleaseContext(gctx)
+
+		if err := e.parseRequest(gctx); err != nil {
+			t.Fatalf("parseRequest error: %v", err)
+		}
+		assert.Equal(t, RequestTypeGeminiInteractions, gctx.RequestType)
+		assert.Equal(t, InteractionOpCreate, gctx.InteractionOp)
+		assert.Equal(t, "gemini-2.5-flash", gctx.Model)
+		assert.Equal(t, "gemini-2.5-flash", gctx.OriginalModel)
+		assert.True(t, gctx.IsStream)
+		assert.Equal(t, "int_0", gctx.PreviousInteractionID)
+		if assert.NotNil(t, gctx.InteractionStore) {
+			assert.False(t, *gctx.InteractionStore)
+		}
+		assert.False(t, gctx.InteractionBackground)
+		assert.Equal(t, "goog-secret", gctx.APIKey)
+	})
+
+	t.Run("GET /v1beta/interactions/int%2F1 with stream=true and key query", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/v1beta/interactions/int%2F1?stream=true&key=client-secret", nil)
+		gctx := AcquireContext(httptest.NewRecorder(), req)
+		defer ReleaseContext(gctx)
+
+		if err := e.parseRequest(gctx); err != nil {
+			t.Fatalf("parseRequest error: %v", err)
+		}
+		assert.Equal(t, RequestTypeGeminiInteractions, gctx.RequestType)
+		assert.Equal(t, InteractionOpGet, gctx.InteractionOp)
+		assert.Equal(t, "int/1", gctx.InteractionID)
+		assert.True(t, gctx.IsStream)
+		assert.Equal(t, "client-secret", gctx.APIKey)
+	})
+
+	t.Run("POST /v1beta/interactions/int_1/cancel", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions/int_1/cancel", nil)
+		gctx := AcquireContext(httptest.NewRecorder(), req)
+		defer ReleaseContext(gctx)
+
+		if err := e.parseRequest(gctx); err != nil {
+			t.Fatalf("parseRequest error: %v", err)
+		}
+		assert.Equal(t, RequestTypeGeminiInteractions, gctx.RequestType)
+		assert.Equal(t, InteractionOpCancel, gctx.InteractionOp)
+		assert.Equal(t, "int_1", gctx.InteractionID)
+		assert.False(t, gctx.IsStream)
+	})
+
+	t.Run("DELETE /v1/interactions/int_1", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, "/v1/interactions/int_1", nil)
+		gctx := AcquireContext(httptest.NewRecorder(), req)
+		defer ReleaseContext(gctx)
+
+		if err := e.parseRequest(gctx); err != nil {
+			t.Fatalf("parseRequest error: %v", err)
+		}
+		assert.Equal(t, RequestTypeGeminiInteractions, gctx.RequestType)
+		assert.Equal(t, InteractionOpDelete, gctx.InteractionOp)
+		assert.Equal(t, "int_1", gctx.InteractionID)
+		assert.False(t, gctx.IsStream)
+	})
+
+	t.Run("rejects dot-segment interaction ids as invalid", func(t *testing.T) {
+		cases := []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/v1/interactions/."},
+			{http.MethodGet, "/v1/interactions/.."},
+			{http.MethodGet, "/v1beta/interactions/%2e"},
+			{http.MethodDelete, "/v1beta/interactions/%2e%2e"},
+			{http.MethodPost, "/v1/interactions/./cancel"},
+			{http.MethodPost, "/v1beta/interactions/%2e%2e/cancel"},
+		}
+		for _, tc := range cases {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			gctx := AcquireContext(httptest.NewRecorder(), req)
+			err := e.parseRequest(gctx)
+			ReleaseContext(gctx)
+			assert.Error(t, err, "%s %s", tc.method, tc.path)
+		}
+
+		// End-to-end HandleRequest returns 400 Bad Request.
+		eng := NewEngine(&EngineConfig{}, nil, nil, nil, zap.NewNop())
+		defer func() { _ = eng.Close() }()
+		for _, tc := range cases {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			eng.HandleRequest(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "%s %s", tc.method, tc.path)
+		}
+	})
+}
+
+func TestErrorFormatter_GeminiInteractions(t *testing.T) {
+	formatter := ErrorFormatterForRequestType(RequestTypeGeminiInteractions)
+
+	formatted := formatter.Format(http.StatusNotFound, errors.New("interaction not found"))
+	raw, err := json.Marshal(formatted)
+	if err != nil {
+		t.Fatalf("marshal formatted error: %v", err)
+	}
+	assert.JSONEq(t, `{"error":{"code":404,"message":"interaction not found","status":"NOT_FOUND"}}`, string(raw))
+
+	sse := formatter.FormatSSE(http.StatusInternalServerError, errors.New("boom"))
+	assert.True(t, strings.HasPrefix(sse, "event: error\ndata: "))
+	assert.True(t, strings.HasSuffix(sse, "\n\n"))
+	dataLine := strings.TrimSuffix(strings.TrimPrefix(sse, "event: error\ndata: "), "\n\n")
+	assert.JSONEq(t, `{"event_type":"error","error":{"code":500,"message":"boom","status":"INTERNAL"}}`, dataLine)
+
+	httpErr := NewInteractionHTTPError(http.StatusNotFound, "interaction not found")
+	assert.Equal(t, "interaction not found", httpErr.Error())
+	assert.Equal(t, http.StatusNotFound, httpErr.Code())
+	assert.False(t, httpErr.Retryable())
+}
+
+type mockAliasResolver struct {
+	aliases map[string]string
+	err     error
+}
+
+func (m *mockAliasResolver) Resolve(_ context.Context, model string) (string, error) {
+	if m.err != nil {
+		return "", m.err
+	}
+	if resolved, ok := m.aliases[model]; ok {
+		return resolved, nil
+	}
+	return model, nil
+}
+
+type testInboundSafeOutboundFilter struct {
+	name      string
+	order     int
+	called    bool
+	lastError error
+}
+
+func (f *testInboundSafeOutboundFilter) Name() string                   { return f.name }
+func (f *testInboundSafeOutboundFilter) Order() int                     { return f.order }
+func (f *testInboundSafeOutboundFilter) Criticality() FilterCriticality { return BestEffort }
+func (f *testInboundSafeOutboundFilter) InboundSafe()                   {}
+func (f *testInboundSafeOutboundFilter) OnResponse(gctx *GatewayContext) error {
+	f.called = true
+	f.lastError = gctx.Err
+	return nil
+}
+
+type testPinnedEndpointRouter struct{}
+
+func (r *testPinnedEndpointRouter) Name() string { return "pinned_endpoint" }
+func (r *testPinnedEndpointRouter) Route(gctx *GatewayContext, endpoints []*Endpoint) []*Endpoint {
+	if gctx == nil || !gctx.PinEndpointRequired {
+		return endpoints
+	}
+	var out []*Endpoint
+	switch {
+	case gctx.PinnedEndpointID != "":
+		for _, ep := range endpoints {
+			if ep != nil && ep.ID == gctx.PinnedEndpointID {
+				if gctx.PinnedUpstreamKeyHash != "" && HashUpstreamKey(ep.APIKey) != gctx.PinnedUpstreamKeyHash {
+					continue
+				}
+				out = append(out, ep)
+			}
+		}
+	case gctx.PinnedProviderCode != "":
+		for _, ep := range endpoints {
+			if ep == nil {
+				continue
+			}
+			pc := ep.ProviderCode
+			if pc == "" {
+				pc = ep.Provider
+			}
+			if pc == gctx.PinnedProviderCode && HashUpstreamKey(ep.APIKey) == gctx.PinnedUpstreamKeyHash {
+				out = append(out, ep)
+			}
+		}
+	}
+	return out
+}
+
+type funcInteractionsProvider struct {
+	name   string
+	invoke func(gctx *GatewayContext) error
+}
+
+func (p *funcInteractionsProvider) Name() string       { return p.name }
+func (p *funcInteractionsProvider) Type() ProviderType { return ProviderGemini }
+func (p *funcInteractionsProvider) RequestTypes() []RequestType {
+	return []RequestType{RequestTypeGeminiInteractions}
+}
+func (p *funcInteractionsProvider) Invoke(gctx *GatewayContext) error {
+	return p.invoke(gctx)
+}
+func (p *funcInteractionsProvider) HealthCheck(context.Context) error { return nil }
+func (p *funcInteractionsProvider) ValidateConfig() error             { return nil }
+
+func newGeminiInteractionsTestEngine(t *testing.T, ss StateStore, endpoints map[string][]*Endpoint, prov Provider, outFilters ...OutboundFilter) *Engine {
+	t.Helper()
+	logger := zap.NewNop()
+	disc := &testInspectDiscovery{endpoints: endpoints}
+	lb := &mockLoadBalancer{provider: prov}
+	pipe := &Pipeline{
+		Name:            string(RequestTypeGeminiInteractions),
+		RequestTypes:    []RequestType{RequestTypeGeminiInteractions},
+		OutboundFilters: outFilters,
+		Invoker: &testClusterInvoker{
+			discovery:  disc,
+			routers:    []Router{&testPinnedEndpointRouter{}},
+			lb:         lb,
+			stateStore: ss,
+		},
+	}
+	engine := NewEngine(&EngineConfig{}, disc, ss, nil, logger)
+	engine.pipelines = map[string]*Pipeline{
+		string(RequestTypeGeminiInteractions): pipe,
+	}
+	t.Cleanup(func() { _ = engine.Close() })
+	return engine
+}
+
+func TestEngine_GeminiInteractions_ControlBindingAndOwnership(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("missing binding returns 404 NOT_FOUND and runs InboundSafe OutboundFilter", func(t *testing.T) {
+		ss := newMockStateStore()
+		var upstreamCalls int
+		prov := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				upstreamCalls++
+				return nil
+			},
+		}
+		safeOut := &testInboundSafeOutboundFilter{name: "safe_out", order: 10}
+		regularOut := &testOutboundFilter{name: "regular_out", order: 20}
+		engine := newGeminiInteractionsTestEngine(t, ss, nil, prov, safeOut, regularOut)
+
+		req := httptest.NewRequest(http.MethodGet, "/v1beta/interactions/int_missing", nil)
+		req.Header.Set("X-Tenant-ID", "t1")
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+		assert.Equal(t, 0, upstreamCalls)
+		assert.True(t, safeOut.called, "InboundSafe outbound filter must run on 404")
+		assert.NotNil(t, safeOut.lastError)
+		assert.False(t, regularOut.called, "non-InboundSafe outbound filter must not run on 404")
+
+		var errBody map[string]map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil {
+			t.Fatalf("unmarshal 404 body: %v (%s)", err, rec.Body.String())
+		}
+		assert.Equal(t, float64(404), errBody["error"]["code"])
+		assert.Equal(t, "NOT_FOUND", errBody["error"]["status"])
+	})
+
+	t.Run("tenant user and apikeyhash mismatches return 404 without invoking upstream", func(t *testing.T) {
+		ss := newMockStateStore()
+		assert.NoError(t, ss.SaveInteractionBinding(ctx, &InteractionBinding{
+			InteractionID: "int_tenant",
+			EndpointID:    "ep-2",
+			ProviderCode:  "google",
+			Model:         "gemini-2.5-flash",
+			Tenant:        "t1",
+			UserID:        "u1",
+		}, time.Minute))
+		assert.NoError(t, ss.SaveInteractionBinding(ctx, &InteractionBinding{
+			InteractionID: "int_toc",
+			EndpointID:    "ep-2",
+			ProviderCode:  "google",
+			Model:         "gemini-2.5-flash",
+			UserID:        "u1",
+		}, time.Minute))
+		assert.NoError(t, ss.SaveInteractionBinding(ctx, &InteractionBinding{
+			InteractionID: "int_keyhash",
+			EndpointID:    "ep-2",
+			ProviderCode:  "google",
+			Model:         "gemini-2.5-flash",
+			APIKeyHash:    HashUpstreamKey("client-key-a"),
+		}, time.Minute))
+
+		var upstreamCalls int
+		prov := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				upstreamCalls++
+				gctx.UpstreamBody = []byte(`{"id":"ok"}`)
+				return nil
+			},
+		}
+		endpoints := map[string][]*Endpoint{
+			"gemini-2.5-flash": {
+				{ID: "ep-1", Provider: "gemini", Model: "gemini-2.5-flash"},
+				{ID: "ep-2", Provider: "gemini", Model: "gemini-2.5-flash"},
+			},
+		}
+		engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+
+		cases := []struct {
+			name    string
+			method  string
+			path    string
+			headers map[string]string
+			want    int
+		}{
+			{
+				name:    "tenant mismatch",
+				method:  http.MethodGet,
+				path:    "/v1/interactions/int_tenant",
+				headers: map[string]string{"X-Tenant-ID": "t2", "X-User-ID": "u1"},
+				want:    http.StatusNotFound,
+			},
+			{
+				name:    "tenant match but user mismatch",
+				method:  http.MethodPost,
+				path:    "/v1/interactions/int_tenant/cancel",
+				headers: map[string]string{"X-Tenant-ID": "t1", "X-User-ID": "u2"},
+				want:    http.StatusNotFound,
+			},
+			{
+				name:    "toc user mismatch",
+				method:  http.MethodDelete,
+				path:    "/v1/interactions/int_toc",
+				headers: map[string]string{"X-User-ID": "u2"},
+				want:    http.StatusNotFound,
+			},
+			{
+				name:    "toc binding rejects tenant scoped request with same user",
+				method:  http.MethodGet,
+				path:    "/v1/interactions/int_toc",
+				headers: map[string]string{"X-Tenant-ID": "t1", "X-User-ID": "u1"},
+				want:    http.StatusNotFound,
+			},
+			{
+				name:    "apikeyhash fallback mismatch",
+				method:  http.MethodGet,
+				path:    "/v1beta/interactions/int_keyhash",
+				headers: map[string]string{"x-goog-api-key": "client-key-b"},
+				want:    http.StatusNotFound,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(tc.method, tc.path, nil)
+				for k, v := range tc.headers {
+					req.Header.Set(k, v)
+				}
+				rec := httptest.NewRecorder()
+				engine.HandleRequest(rec, req)
+				assert.Equal(t, tc.want, rec.Code)
+				assert.Equal(t, 0, upstreamCalls)
+			})
+		}
+
+		// Matching raw API key via fallback HashUpstreamKey succeeds.
+		req := httptest.NewRequest(http.MethodGet, "/v1beta/interactions/int_keyhash", nil)
+		req.Header.Set("x-goog-api-key", "client-key-a")
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, 1, upstreamCalls)
+	})
+
+	t.Run("matching owner on GET populates context and invokes pinned endpoint", func(t *testing.T) {
+		ss := newMockStateStore()
+		assert.NoError(t, ss.SaveInteractionBinding(ctx, &InteractionBinding{
+			InteractionID:   "int_get",
+			EndpointID:      "ep-2",
+			ProviderCode:    "google",
+			UpstreamKeyHash: HashUpstreamKey("key-b"),
+			Model:           "gemini-2.5-flash",
+			Tenant:          "t1",
+			UserID:          "u1",
+			UsageSettled:    true,
+		}, time.Minute))
+
+		var gotModel, gotOrigModel, gotPinnedID, gotPinnedKeyHash, gotSelectedID string
+		var gotPinReq, gotSettled bool
+		prov := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				gotModel = gctx.Model
+				gotOrigModel = gctx.OriginalModel
+				gotPinnedID = gctx.PinnedEndpointID
+				gotPinnedKeyHash = gctx.PinnedUpstreamKeyHash
+				gotPinReq = gctx.PinEndpointRequired
+				gotSettled = gctx.InteractionUsageSettled
+				if gctx.SelectedEndpoint != nil {
+					gotSelectedID = gctx.SelectedEndpoint.ID
+				}
+				gctx.UpstreamBody = []byte(`{"id":"int_get","status":"completed"}`)
+				return nil
+			},
+		}
+		endpoints := map[string][]*Endpoint{
+			"gemini-2.5-flash": {
+				{ID: "ep-1", Provider: "gemini", APIKey: "key-a", Model: "gemini-2.5-flash"},
+				{ID: "ep-2", Provider: "gemini", APIKey: "key-b", Model: "gemini-2.5-flash"},
+			},
+		}
+		engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+		// Control ops must skip aliasService.Resolve completely after binding restore.
+		engine.SetAliasService(&mockAliasResolver{err: errors.New("alias service should not be called on control ops")})
+
+		req := httptest.NewRequest(http.MethodGet, "/v1/interactions/int_get", nil)
+		req.Header.Set("X-Tenant-ID", "t1")
+		req.Header.Set("X-User-ID", "u1")
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "gemini-2.5-flash", gotModel)
+		assert.Equal(t, "gemini-2.5-flash", gotOrigModel)
+		assert.Equal(t, "ep-2", gotPinnedID)
+		assert.Equal(t, HashUpstreamKey("key-b"), gotPinnedKeyHash)
+		assert.True(t, gotPinReq)
+		assert.True(t, gotSettled)
+		assert.Equal(t, "ep-2", gotSelectedID)
+		assert.JSONEq(t, `{"id":"int_get","status":"completed"}`, rec.Body.String())
+	})
+
+	t.Run("DELETE logs warn when DeleteInteractionBinding fails", func(t *testing.T) {
+		baseSS := newMockStateStore()
+		assert.NoError(t, baseSS.SaveInteractionBinding(ctx, &InteractionBinding{
+			InteractionID: "int_del_err",
+			EndpointID:    "ep-1",
+			ProviderCode:  "google",
+			Model:         "gemini-2.5-flash",
+			Tenant:        "t1",
+		}, time.Minute))
+		errSS := &deleteErrStateStore{StateStore: baseSS, deleteErr: errors.New("redis delete failed")}
+		prov := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				gctx.UpstreamResponse = &http.Response{StatusCode: http.StatusNoContent}
+				return nil
+			},
+		}
+		endpoints := map[string][]*Endpoint{
+			"gemini-2.5-flash": {{ID: "ep-1", Provider: "gemini", Model: "gemini-2.5-flash"}},
+		}
+		observedCore, logs := observer.New(zap.WarnLevel)
+		engine := newGeminiInteractionsTestEngine(t, errSS, endpoints, prov)
+		engine.logger = zap.New(observedCore)
+
+		req := httptest.NewRequest(http.MethodDelete, "/v1/interactions/int_del_err", nil)
+		req.Header.Set("X-Tenant-ID", "t1")
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+
+		assert.Equal(t, http.StatusNoContent, rec.Code)
+		warnEntries := logs.FilterMessage("failed to delete interaction binding").All()
+		if assert.Len(t, warnEntries, 1) {
+			assert.Equal(t, "int_del_err", warnEntries[0].ContextMap()["interaction_id"])
+		}
+	})
+
+	t.Run("matching owner on DELETE cleans binding on 200 empty, 204, and upstream 404", func(t *testing.T) {
+		deleteCases := []struct {
+			name        string
+			id          string
+			status      int
+			body        []byte
+			invokeErr   error
+			wantDeleted bool
+		}{
+			{
+				name:        "upstream 200 empty body",
+				id:          "int_del_200",
+				status:      http.StatusOK,
+				body:        []byte{},
+				wantDeleted: true,
+			},
+			{
+				name:        "upstream 204 no content",
+				id:          "int_del_204",
+				status:      http.StatusNoContent,
+				body:        nil,
+				wantDeleted: true,
+			},
+			{
+				name:        "upstream 404 still cleans binding",
+				id:          "int_del_404",
+				status:      http.StatusNotFound,
+				invokeErr:   NewInteractionHTTPError(http.StatusNotFound, "not found upstream"),
+				wantDeleted: true,
+			},
+			{
+				name:        "upstream 500 keeps binding",
+				id:          "int_del_500",
+				status:      http.StatusInternalServerError,
+				invokeErr:   errors.New("upstream error: status 500"),
+				wantDeleted: false,
+			},
+		}
+
+		for _, tc := range deleteCases {
+			t.Run(tc.name, func(t *testing.T) {
+				ss := newMockStateStore()
+				assert.NoError(t, ss.SaveInteractionBinding(ctx, &InteractionBinding{
+					InteractionID: tc.id,
+					EndpointID:    "ep-1",
+					ProviderCode:  "google",
+					Model:         "gemini-2.5-flash",
+					Tenant:        "t1",
+				}, time.Minute))
+
+				prov := &funcInteractionsProvider{
+					name: "gemini",
+					invoke: func(gctx *GatewayContext) error {
+						gctx.UpstreamResponse = &http.Response{StatusCode: tc.status}
+						gctx.UpstreamBody = tc.body
+						return tc.invokeErr
+					},
+				}
+				endpoints := map[string][]*Endpoint{
+					"gemini-2.5-flash": {{ID: "ep-1", Provider: "gemini", Model: "gemini-2.5-flash"}},
+				}
+				engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+
+				req := httptest.NewRequest(http.MethodDelete, "/v1/interactions/"+tc.id, nil)
+				req.Header.Set("X-Tenant-ID", "t1")
+				rec := httptest.NewRecorder()
+				engine.HandleRequest(rec, req)
+
+				assert.Equal(t, tc.status, rec.Code)
+				if tc.status == http.StatusNoContent {
+					assert.Empty(t, rec.Body.Bytes())
+					assert.Empty(t, rec.Header().Get("Content-Type"))
+				}
+				if tc.status == http.StatusOK {
+					assert.Empty(t, rec.Body.Bytes())
+					assert.Empty(t, rec.Header().Get("Content-Type"))
+				}
+
+				got, err := ss.GetInteractionBinding(ctx, tc.id)
+				assert.NoError(t, err)
+				if tc.wantDeleted {
+					assert.Nil(t, got)
+				} else {
+					assert.NotNil(t, got)
+				}
+			})
+		}
+	})
+}
+
+func TestEngine_GeminiInteractions_AliasAndRealModelPreservedInBinding(t *testing.T) {
+	ss := newMockStateStore()
+	ep := &Endpoint{
+		ID:            "ep-real-1",
+		Provider:      "gemini",
+		ProviderCode:  "google-ai",
+		APIKey:        "upstream-secret-key",
+		Model:         "gemini-2.5-flash",
+		UpstreamModel: "models/gemini-2.5-flash-001",
+		RequestTypes:  []RequestType{RequestTypeGeminiInteractions},
+	}
+
+	var observedProviderModel string
+	prov := &funcInteractionsProvider{
+		name: "gemini",
+		invoke: func(gctx *GatewayContext) error {
+			orig := gctx.Model
+			gctx.Model = ep.EffectiveModel()
+			defer func() { gctx.Model = orig }()
+			observedProviderModel = gctx.Model
+			if gctx.OnInteractionCreated != nil {
+				gctx.OnInteractionCreated("int_alias_1")
+			}
+			gctx.UpstreamBody = []byte(`{"id":"int_alias_1","status":"completed"}`)
+			return nil
+		},
+	}
+
+	endpoints := map[string][]*Endpoint{
+		"gemini-2.5-flash": {ep},
+	}
+	engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+	engine.SetAliasService(&mockAliasResolver{
+		aliases: map[string]string{"fast-gemini": "gemini-2.5-flash"},
+	})
+	engine.SetInteractionBindingTTL(2 * time.Hour)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", strings.NewReader(`{"model":"fast-gemini","input":"hello"}`))
+	req.Header.Set("X-Tenant-ID", "t1")
+	req.Header.Set("X-User-ID", "u1")
+	req.Header.Set("x-goog-api-key", "client-secret")
+	rec := httptest.NewRecorder()
+
+	engine.HandleRequest(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "models/gemini-2.5-flash-001", observedProviderModel)
+
+	binding, err := ss.GetInteractionBinding(context.Background(), "int_alias_1")
+	assert.NoError(t, err)
+	if binding == nil {
+		t.Fatal("expected stored InteractionBinding, got nil")
+	}
+	assert.Equal(t, "gemini-2.5-flash", binding.Model)
+	assert.Equal(t, "ep-real-1", binding.EndpointID)
+	assert.Equal(t, "google-ai", binding.ProviderCode)
+	assert.Equal(t, HashUpstreamKey("upstream-secret-key"), binding.UpstreamKeyHash)
+	assert.NotContains(t, binding.UpstreamKeyHash, "upstream-secret-key")
+	assert.Equal(t, "t1", binding.Tenant)
+	assert.Equal(t, "u1", binding.UserID)
+	assert.Equal(t, HashUpstreamKey("client-secret"), binding.APIKeyHash)
+
+	assert.Equal(t, 2*time.Hour, engine.effectiveInteractionBindingTTL())
+	engine.SetInteractionBindingTTL(0)
+	assert.Equal(t, 7*24*time.Hour, engine.effectiveInteractionBindingTTL())
+	engine.SetInteractionBindingTTL(-time.Second)
+	assert.Equal(t, 7*24*time.Hour, engine.effectiveInteractionBindingTTL())
+
+	t.Run("store=false disables OnInteractionCreated persistence", func(t *testing.T) {
+		var sawCallback bool
+		provNoStore := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				sawCallback = gctx.OnInteractionCreated != nil
+				gctx.UpstreamBody = []byte(`{"id":"int_nostore"}`)
+				return nil
+			},
+		}
+		engNoStore := newGeminiInteractionsTestEngine(t, ss, endpoints, provNoStore)
+		reqNoStore := httptest.NewRequest(http.MethodPost, "/v1/interactions", strings.NewReader(`{"model":"gemini-2.5-flash","input":"hi","store":false}`))
+		recNoStore := httptest.NewRecorder()
+		engNoStore.HandleRequest(recNoStore, reqNoStore)
+
+		assert.Equal(t, http.StatusOK, recNoStore.Code)
+		assert.False(t, sawCallback)
+		b, err := ss.GetInteractionBinding(context.Background(), "int_nostore")
+		assert.NoError(t, err)
+		assert.Nil(t, b)
+	})
+}
+
+func TestEngine_GeminiInteractions_PreviousInteractionBindingAndOwnership(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("same model pins previous endpoint id", func(t *testing.T) {
+		ss := newMockStateStore()
+		assert.NoError(t, ss.SaveInteractionBinding(ctx, &InteractionBinding{
+			InteractionID:   "prev_same",
+			EndpointID:      "ep-2",
+			ProviderCode:    "google-a",
+			UpstreamKeyHash: HashUpstreamKey("key-a"),
+			Model:           "gemini-2.5-flash",
+			Tenant:          "t1",
+		}, time.Minute))
+
+		var gotPinnedID, gotPinnedProvider, gotPinnedKeyHash string
+		var gotPinRequired, gotUnbound bool
+		prov := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				gotPinnedID = gctx.PinnedEndpointID
+				gotPinnedProvider = gctx.PinnedProviderCode
+				gotPinnedKeyHash = gctx.PinnedUpstreamKeyHash
+				gotPinRequired = gctx.PinEndpointRequired
+				gotUnbound = gctx.PreviousInteractionUnbound
+				gctx.UpstreamBody = []byte(`{"id":"int_next"}`)
+				return nil
+			},
+		}
+		endpoints := map[string][]*Endpoint{
+			"gemini-2.5-flash": {
+				{ID: "ep-1", ProviderCode: "google-a", APIKey: "key-a", Model: "gemini-2.5-flash"},
+				{ID: "ep-2", ProviderCode: "google-a", APIKey: "key-a", Model: "gemini-2.5-flash"},
+			},
+		}
+		engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+
+		body := `{"model":"gemini-2.5-flash","input":"continue","previous_interaction_id":"prev_same"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/interactions", strings.NewReader(body))
+		req.Header.Set("X-Tenant-ID", "t1")
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "ep-2", gotPinnedID)
+		assert.Empty(t, gotPinnedProvider)
+		assert.Equal(t, HashUpstreamKey("key-a"), gotPinnedKeyHash)
+		assert.True(t, gotPinRequired)
+		assert.False(t, gotUnbound)
+	})
+
+	t.Run("same model with shared EndpointID pins both EndpointID and UpstreamKeyHash", func(t *testing.T) {
+		ss := newMockStateStore()
+		assert.NoError(t, ss.SaveInteractionBinding(ctx, &InteractionBinding{
+			InteractionID:   "prev_shared",
+			EndpointID:      "ep-shared",
+			ProviderCode:    "google",
+			UpstreamKeyHash: HashUpstreamKey("key-b"),
+			Model:           "gemini-2.5-flash",
+			Tenant:          "t1",
+		}, time.Minute))
+
+		var selectedAPIKey string
+		prov := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				if gctx.SelectedEndpoint != nil {
+					selectedAPIKey = gctx.SelectedEndpoint.APIKey
+				}
+				gctx.UpstreamBody = []byte(`{"id":"int_next_shared"}`)
+				return nil
+			},
+		}
+		endpoints := map[string][]*Endpoint{
+			"gemini-2.5-flash": {
+				{ID: "ep-shared", ProviderCode: "google", APIKey: "key-a", Model: "gemini-2.5-flash"},
+				{ID: "ep-shared", ProviderCode: "google", APIKey: "key-b", Model: "gemini-2.5-flash"},
+			},
+		}
+		engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+
+		body := `{"model":"gemini-2.5-flash","input":"continue","previous_interaction_id":"prev_shared"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/interactions", strings.NewReader(body))
+		req.Header.Set("X-Tenant-ID", "t1")
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "key-b", selectedAPIKey)
+	})
+
+	t.Run("different logical model pins provider code and upstream key hash", func(t *testing.T) {
+		ss := newMockStateStore()
+		assert.NoError(t, ss.SaveInteractionBinding(ctx, &InteractionBinding{
+			InteractionID:   "prev_diff",
+			EndpointID:      "ep-flash-1",
+			ProviderCode:    "google-b",
+			UpstreamKeyHash: HashUpstreamKey("key-b"),
+			Model:           "gemini-2.5-flash",
+			Tenant:          "t1",
+		}, time.Minute))
+
+		var gotPinnedID, gotPinnedProvider, gotPinnedKeyHash, gotSelectedID string
+		var gotPinRequired, gotUnbound bool
+		prov := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				gotPinnedID = gctx.PinnedEndpointID
+				gotPinnedProvider = gctx.PinnedProviderCode
+				gotPinnedKeyHash = gctx.PinnedUpstreamKeyHash
+				gotPinRequired = gctx.PinEndpointRequired
+				gotUnbound = gctx.PreviousInteractionUnbound
+				if gctx.SelectedEndpoint != nil {
+					gotSelectedID = gctx.SelectedEndpoint.ID
+				}
+				gctx.UpstreamBody = []byte(`{"id":"int_pro"}`)
+				return nil
+			},
+		}
+		endpoints := map[string][]*Endpoint{
+			"gemini-2.5-pro": {
+				{ID: "ep-pro-a", ProviderCode: "google-a", APIKey: "key-a", Model: "gemini-2.5-pro"},
+				{ID: "ep-pro-b", ProviderCode: "google-b", APIKey: "key-b", Model: "gemini-2.5-pro"},
+			},
+		}
+		engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+
+		body := `{"model":"gemini-2.5-pro","input":"switch","previous_interaction_id":"prev_diff"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/interactions", strings.NewReader(body))
+		req.Header.Set("X-Tenant-ID", "t1")
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Empty(t, gotPinnedID)
+		assert.Equal(t, "google-b", gotPinnedProvider)
+		assert.Equal(t, HashUpstreamKey("key-b"), gotPinnedKeyHash)
+		assert.True(t, gotPinRequired)
+		assert.False(t, gotUnbound)
+		assert.Equal(t, "ep-pro-b", gotSelectedID)
+	})
+
+	t.Run("cross-tenant previous_interaction_id returns 404 without invoking upstream", func(t *testing.T) {
+		ss := newMockStateStore()
+		assert.NoError(t, ss.SaveInteractionBinding(ctx, &InteractionBinding{
+			InteractionID: "prev_other",
+			EndpointID:    "ep-1",
+			Model:         "gemini-2.5-flash",
+			Tenant:        "t1",
+		}, time.Minute))
+
+		var upstreamCalls int
+		prov := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				upstreamCalls++
+				return nil
+			},
+		}
+		endpoints := map[string][]*Endpoint{
+			"gemini-2.5-flash": {{ID: "ep-1", Provider: "gemini", Model: "gemini-2.5-flash"}},
+		}
+		engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+
+		body := `{"model":"gemini-2.5-flash","input":"hijack","previous_interaction_id":"prev_other"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/interactions", strings.NewReader(body))
+		req.Header.Set("X-Tenant-ID", "t2")
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+		assert.Equal(t, 0, upstreamCalls)
+	})
+
+	t.Run("missing previous_interaction_id marks PreviousInteractionUnbound", func(t *testing.T) {
+		ss := newMockStateStore()
+		var gotUnbound, gotPinRequired bool
+		prov := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				gotUnbound = gctx.PreviousInteractionUnbound
+				gotPinRequired = gctx.PinEndpointRequired
+				gctx.UpstreamBody = []byte(`{"id":"int_unbound"}`)
+				return nil
+			},
+		}
+		endpoints := map[string][]*Endpoint{
+			"gemini-2.5-flash": {{ID: "ep-1", Provider: "gemini", Model: "gemini-2.5-flash"}},
+		}
+		engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+
+		body := `{"model":"gemini-2.5-flash","input":"orphan","previous_interaction_id":"prev_missing"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/interactions", strings.NewReader(body))
+		req.Header.Set("X-Tenant-ID", "t1")
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.True(t, gotUnbound)
+		assert.False(t, gotPinRequired)
+	})
+}
+
+func TestEngine_GeminiInteractions_StreamPrematureEOFVsBackground(t *testing.T) {
+	endpoints := map[string][]*Endpoint{
+		"gemini-2.5-flash": {{ID: "ep-1", Provider: "gemini", Model: "gemini-2.5-flash"}},
+	}
+
+	t.Run("non-background stream without terminal tag emits SSE error frame", func(t *testing.T) {
+		ss := newMockStateStore()
+		prov := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				gctx.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+				gctx.ResponseWriter.WriteHeader(http.StatusOK)
+				_, _ = gctx.ResponseWriter.Write([]byte("event: interaction.created\ndata: {\"event_type\":\"interaction.created\"}\n\n"))
+				gctx.TriggerFirstByte()
+				return nil
+			},
+		}
+		engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+
+		req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", strings.NewReader(`{"model":"gemini-2.5-flash","input":"hi","stream":true,"background":false}`))
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		body := rec.Body.String()
+		assert.Contains(t, body, "event: error\n")
+		assert.Contains(t, body, `"event_type":"error"`)
+	})
+
+	t.Run("background stream without terminal tag does not emit premature EOF error", func(t *testing.T) {
+		ss := newMockStateStore()
+		prov := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				gctx.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+				gctx.ResponseWriter.WriteHeader(http.StatusOK)
+				_, _ = gctx.ResponseWriter.Write([]byte("event: interaction.created\ndata: {\"event_type\":\"interaction.created\"}\n\n"))
+				gctx.TriggerFirstByte()
+				return nil
+			},
+		}
+		engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+
+		req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", strings.NewReader(`{"model":"gemini-2.5-flash","input":"hi","stream":true,"background":true}`))
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		body := rec.Body.String()
+		assert.Contains(t, body, "event: interaction.created")
+		assert.NotContains(t, body, "event: error")
+	})
+
+	t.Run("non-background stream with terminal tag succeeds cleanly", func(t *testing.T) {
+		ss := newMockStateStore()
+		prov := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				gctx.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+				gctx.ResponseWriter.WriteHeader(http.StatusOK)
+				_, _ = gctx.ResponseWriter.Write([]byte("event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\"}\n\n"))
+				gctx.TriggerFirstByte()
+				gctx.Tags["interaction_terminal_sent"] = "true"
+				return nil
+			},
+		}
+		engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+
+		req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", strings.NewReader(`{"model":"gemini-2.5-flash","input":"hi","stream":true}`))
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.NotContains(t, rec.Body.String(), "event: error")
+	})
+}
+
+type deleteErrStateStore struct {
+	StateStore
+	deleteErr error
+}
+
+func (s *deleteErrStateStore) DeleteInteractionBinding(ctx context.Context, interactionID string) error {
+	return s.deleteErr
+}
+
+type funcPolicyProvider struct {
+	fn func(ctx context.Context, tenantCode, userID, model string) (*policy.Policy, error)
+}
+
+func (f *funcPolicyProvider) GetPolicy(ctx context.Context, tenantCode, userID, model string) (*policy.Policy, error) {
+	return f.fn(ctx, tenantCode, userID, model)
+}
+
+type authLikeInboundFilter struct {
+	calls int
+}
+
+func (f *authLikeInboundFilter) Name() string { return "auth" }
+func (f *authLikeInboundFilter) Order() int   { return 10 }
+func (f *authLikeInboundFilter) OnRequest(gctx *GatewayContext) error {
+	f.calls++
+	if gctx.UserID == "" && gctx.Tenant == "" {
+		return &testHTTPError{code: http.StatusUnauthorized, message: "missing authentication user or tenant"}
+	}
+	if gctx.Policy == nil {
+		return &testHTTPError{code: http.StatusForbidden, message: "no policy matched"}
+	}
+	for _, perm := range gctx.Policy.Permissions {
+		if perm == "*" || perm == gctx.Model {
+			return nil
+		}
+	}
+	return &testHTTPError{code: http.StatusForbidden, message: "access denied to model: " + gctx.Model}
+}
+
+func TestEngine_HandleRequest_GeminiInteractions_AgentRejectedBeforePolicyAndAuth(t *testing.T) {
+	ss := newMockStateStore()
+	disc := &testInspectDiscovery{
+		endpoints: map[string][]*Endpoint{
+			"gemini-2.5-flash": {{ID: "ep-1", Provider: "gemini", Model: "gemini-2.5-flash"}},
+		},
+	}
+	var invokerCalls int
+	prov := &funcInteractionsProvider{
+		name: "gemini",
+		invoke: func(gctx *GatewayContext) error {
+			invokerCalls++
+			gctx.UpstreamBody = []byte(`{"id":"int_ok","status":"completed"}`)
+			return nil
+		},
+	}
+	var policyCalls int
+	pp := &funcPolicyProvider{
+		fn: func(ctx context.Context, tenantCode, userID, model string) (*policy.Policy, error) {
+			policyCalls++
+			if model == "" {
+				return nil, nil
+			}
+			return &policy.Policy{
+				Permissions: []string{"gemini-2.5-flash"},
+				Billing:     &policy.BillingPolicy{},
+			}, nil
+		},
+	}
+	authFilter := &authLikeInboundFilter{}
+
+	engine := NewEngine(&EngineConfig{}, disc, ss, pp, zap.NewNop())
+	engine.pipelines = map[string]*Pipeline{
+		string(RequestTypeGeminiInteractions): {
+			Name:           string(RequestTypeGeminiInteractions),
+			RequestTypes:   []RequestType{RequestTypeGeminiInteractions},
+			InboundFilters: []InboundFilter{authFilter},
+			Invoker: &testClusterInvoker{
+				discovery:  disc,
+				routers:    []Router{},
+				lb:         &mockLoadBalancer{provider: prov},
+				stateStore: ss,
+			},
+		},
+	}
+	t.Cleanup(func() { _ = engine.Close() })
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{name: "v1beta_agent_without_model", path: "/v1beta/interactions", body: `{"agent":"deep-research-v1","input":"hi"}`},
+		{name: "v1_agent_without_model", path: "/v1/interactions", body: `{"agent":"deep-research-v1","input":"hi"}`},
+		{name: "whitespace_model_with_agent", path: "/v1beta/interactions", body: `{"agent":"deep-research-v1","model":"   ","input":"hi"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("X-Tenant-ID", "t1")
+			rec := httptest.NewRecorder()
+			engine.HandleRequest(rec, req)
+
+			assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+			var errResp struct {
+				Error struct {
+					Code    int    `json:"code"`
+					Message string `json:"message"`
+					Status  string `json:"status"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+				t.Fatalf("unmarshal 400 body: %v (%s)", err, rec.Body.String())
+			}
+			assert.Equal(t, http.StatusBadRequest, errResp.Error.Code)
+			assert.Equal(t, "INVALID_ARGUMENT", errResp.Error.Status)
+			assert.Equal(t, "agent interactions are not supported; model is required", errResp.Error.Message)
+			assert.Equal(t, 0, policyCalls)
+			assert.Equal(t, 0, authFilter.calls)
+			assert.Equal(t, 0, invokerCalls)
+		})
+	}
+
+	t.Run("model_present_with_agent_proceeds", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", strings.NewReader(`{"agent":"deep-research-v1","model":"gemini-2.5-flash","input":"hi"}`))
+		req.Header.Set("X-Tenant-ID", "t1")
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Equal(t, 1, policyCalls)
+		assert.Equal(t, 1, authFilter.calls)
+		assert.Equal(t, 1, invokerCalls)
+	})
 }

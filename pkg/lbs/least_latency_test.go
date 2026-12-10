@@ -98,6 +98,18 @@ func (m *mockLatencyStateStore) GetEMA(ctx context.Context, key string) (float64
 func (m *mockLatencyStateStore) UpdateEMA(ctx context.Context, key string, actual int64, alpha float64) (float64, error) {
 	return 0, nil
 }
+func (m *mockLatencyStateStore) SaveInteractionBinding(ctx context.Context, binding *core.InteractionBinding, ttl time.Duration) error {
+	return nil
+}
+func (m *mockLatencyStateStore) GetInteractionBinding(ctx context.Context, interactionID string) (*core.InteractionBinding, error) {
+	return nil, nil
+}
+func (m *mockLatencyStateStore) DeleteInteractionBinding(ctx context.Context, interactionID string) error {
+	return nil
+}
+func (m *mockLatencyStateStore) ClaimInteractionUsageSettlement(ctx context.Context, interactionID string, ttl time.Duration) (bool, error) {
+	return false, nil
+}
 func (m *mockLatencyStateStore) Close() error { return nil }
 
 func TestLeastLatencyLoadBalancer_MetricTTFT(t *testing.T) {

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 const testAPIKeyPepper = "api-key-test-pepper"
@@ -242,3 +244,99 @@ func TestApiKeyService_PurgeCache(t *testing.T) {
 	}
 }
 
+type shortKeyStubProvider struct {
+	getErr    error
+	getItem   *config.HTTPApiKeyItem
+	deductErr error
+}
+
+func (p *shortKeyStubProvider) GetConfig(context.Context, string) (*config.GatewayConfig, error) {
+	return nil, nil
+}
+
+func (p *shortKeyStubProvider) GetPolicies(context.Context, string, string, string) ([]config.HTTPPolicyItem, error) {
+	return nil, nil
+}
+
+func (p *shortKeyStubProvider) GetApiKey(context.Context, string) (*config.HTTPApiKeyItem, error) {
+	if p.getErr != nil {
+		return nil, p.getErr
+	}
+	return p.getItem, nil
+}
+
+func (p *shortKeyStubProvider) GetUserModels(context.Context, string) ([]string, error) {
+	return nil, nil
+}
+
+func (p *shortKeyStubProvider) GetTenantModels(context.Context, string) ([]string, error) {
+	return nil, nil
+}
+
+func (p *shortKeyStubProvider) DeductCredits(context.Context, string, int64) (int64, error) {
+	return 0, p.deductErr
+}
+
+func TestApiKeyService_ShortKeyLoggingNoPanic(t *testing.T) {
+	cases := []struct {
+		name       string
+		key        string
+		wantLogKey string
+	}{
+		{name: "empty", key: "", wantLogKey: "***"},
+		{name: "three_chars", key: "bad", wantLogKey: "***"},
+		{name: "exact_eight_chars", key: "12345678", wantLogKey: "***"},
+		{name: "nine_chars", key: "123456789", wantLogKey: "12345678..."},
+	}
+
+	t.Run("ValidateKey_error_with_short_keys", func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				coreObs, logs := observer.New(zap.ErrorLevel)
+				svc := NewApiKeyService(&shortKeyStubProvider{
+					getErr: errors.New("key not found"),
+				}, &log.Logger{Logger: zap.New(coreObs)})
+
+				info, err := svc.ValidateKey(context.Background(), tc.key)
+				if err == nil || info != nil {
+					t.Fatalf("expected ValidateKey error, got info=%v err=%v", info, err)
+				}
+				entries := logs.All()
+				if len(entries) != 1 {
+					t.Fatalf("expected 1 error log entry, got %d", len(entries))
+				}
+				if got := entries[0].ContextMap()["key"]; got != tc.wantLogKey {
+					t.Fatalf("logged key = %v, want %q", got, tc.wantLogKey)
+				}
+			})
+		}
+	})
+
+	t.Run("DeductCredits_error_with_short_keys", func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				coreObs, logs := observer.New(zap.ErrorLevel)
+				svc := NewApiKeyService(&shortKeyStubProvider{
+					getItem: &config.HTTPApiKeyItem{
+						UserID:  "usr_short",
+						Status:  1,
+						Credits: 100,
+					},
+					deductErr: errors.New("redis unavailable"),
+				}, &log.Logger{Logger: zap.New(coreObs)})
+
+				_, err := svc.DeductCredits(context.Background(), tc.key, 10)
+				if err == nil {
+					t.Fatal("expected DeductCredits error, got nil")
+				}
+				entries := logs.All()
+				if len(entries) != 1 {
+					t.Fatalf("expected 1 error log entry, got %d", len(entries))
+				}
+				if got := entries[0].ContextMap()["api_key"]; got != tc.wantLogKey {
+					t.Fatalf("logged api_key = %v, want %q", got, tc.wantLogKey)
+				}
+			})
+		}
+	})
+}

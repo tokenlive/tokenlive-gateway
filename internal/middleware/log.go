@@ -124,7 +124,7 @@ func shouldLogRequestBody(path string) bool {
 	if path == "/metrics" {
 		return false
 	}
-	return !strings.HasPrefix(path, "/v1/")
+	return !strings.HasPrefix(path, "/v1/") && !strings.HasPrefix(path, "/v1beta/")
 }
 
 func truncateLogBody(body string) string {

@@ -106,6 +106,11 @@ func (h *LLMHandler) GeminiGenerateContent(c *gin.Context) {
 	h.engine.HandleRequest(c.Writer, c.Request)
 }
 
+// GeminiInteractions 处理 Gemini 原生 Interactions API 请求。
+func (h *LLMHandler) GeminiInteractions(c *gin.Context) {
+	h.engine.HandleRequest(c.Writer, c.Request)
+}
+
 // ListModels 按客户端协议返回当前 API Key 授权的模型列表。
 func (h *LLMHandler) ListModels(c *gin.Context) {
 	tenant := c.GetString("tenant")

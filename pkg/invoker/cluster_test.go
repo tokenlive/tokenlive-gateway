@@ -13,6 +13,7 @@ import (
 
 	"github.com/tokenlive/tokenlive-gateway/pkg/core"
 	"github.com/tokenlive/tokenlive-gateway/pkg/policy"
+	"github.com/tokenlive/tokenlive-gateway/pkg/routers"
 
 	"go.uber.org/zap"
 )
@@ -85,6 +86,22 @@ func (m *mockStateStore) GetEMA(ctx context.Context, key string) (float64, error
 
 func (m *mockStateStore) UpdateEMA(ctx context.Context, key string, actual int64, alpha float64) (float64, error) {
 	return 0, nil
+}
+
+func (m *mockStateStore) SaveInteractionBinding(ctx context.Context, binding *core.InteractionBinding, ttl time.Duration) error {
+	return nil
+}
+
+func (m *mockStateStore) GetInteractionBinding(ctx context.Context, interactionID string) (*core.InteractionBinding, error) {
+	return nil, nil
+}
+
+func (m *mockStateStore) DeleteInteractionBinding(ctx context.Context, interactionID string) error {
+	return nil
+}
+
+func (m *mockStateStore) ClaimInteractionUsageSettlement(ctx context.Context, interactionID string, ttl time.Duration) (bool, error) {
+	return false, nil
 }
 
 func (m *mockStateStore) Close() error { return nil }
@@ -1008,4 +1025,632 @@ func TestClusterInvoker_FatalErrAbortsRetry(t *testing.T) {
 	if gctx.AttemptCount != 0 {
 		t.Errorf("expected 0 attempts, got %d", gctx.AttemptCount)
 	}
+}
+
+func TestClusterInvoker_PinnedEndpointCircuitOpenReturnsFatalNoDegrade(t *testing.T) {
+	logger := zap.NewNop()
+	stateStore := newMockStateStore()
+	cbManager := core.NewCircuitBreakerManager()
+
+	p1 := &countingProvider{name: "gemini"}
+	p2 := &countingProvider{name: "gemini"}
+
+	ep1 := &core.Endpoint{
+		ID:               "ep-1",
+		Provider:         "gemini-a",
+		ProviderProtocol: string(core.ProtocolGemini),
+		Model:            "gemini-2.5-flash",
+		RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+		ProviderImpl:     p1,
+	}
+	ep2 := &core.Endpoint{
+		ID:               "ep-2",
+		Provider:         "gemini-b",
+		ProviderProtocol: string(core.ProtocolGemini),
+		Model:            "gemini-2.5-flash",
+		RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+		ProviderImpl:     p2,
+	}
+
+	// Open ep-1 circuit breaker; keep ep-2 closed/healthy.
+	cbManager.RecordRaw(ep1.ID, false, 10, 1, 1, 30*time.Second)
+	if cbManager.GetState(ep1.ID) != core.CircuitOpen {
+		t.Fatalf("expected ep-1 circuit open, got %v", cbManager.GetState(ep1.ID))
+	}
+
+	ci := NewClusterInvoker(
+		&mockDiscovery{endpoints: []*core.Endpoint{ep1, ep2}},
+		[]core.Router{
+			routers.NewPinnedEndpointRouter(),
+			routers.NewCircuitBreakerRouter(cbManager, false, logger),
+		},
+		map[string]core.LoadBalancer{"round_robin": &testRoundRobin{}},
+		&policy.RetryPolicy{Retry: 1, BaseMs: 1, ErrorCodes: []string{"500"}},
+		cbManager,
+		stateStore,
+		logger,
+		nil,
+	)
+
+	gctx := newTestGatewayContext()
+	defer core.ReleaseContext(gctx)
+	gctx.RequestType = core.RequestTypeGeminiInteractions
+	gctx.Model = "gemini-2.5-flash"
+	gctx.PinEndpointRequired = true
+	gctx.PinnedEndpointID = "ep-1"
+	gctx.Policy = &policy.Policy{
+		CircuitBreakPolicies: []*policy.CircuitBreakPolicy{
+			{
+				ID:                      "cb-instance",
+				Level:                   "INSTANCE",
+				SlidingWindowSize:       10,
+				MinCallsThreshold:       1,
+				FailureRateThreshold:    1,
+				WaitDurationInOpenState: 30000,
+			},
+		},
+		InvocationPolicy: &policy.InvocationPolicy{
+			FallbackPolicy: &policy.FallbackPolicy{Targets: []string{"gemini-2.5-pro"}},
+		},
+	}
+
+	err := ci.Invoke(gctx)
+	if !errors.Is(err, core.ErrFatalNoAvailableEndpoint) {
+		t.Fatalf("expected ErrFatalNoAvailableEndpoint, got %v", err)
+	}
+	if gctx.FatalErr != core.ErrFatalNoAvailableEndpoint {
+		t.Fatalf("expected gctx.FatalErr == ErrFatalNoAvailableEndpoint, got %v", gctx.FatalErr)
+	}
+	if core.CanFallbackModel(gctx, err) {
+		t.Fatal("expected CanFallbackModel == false when pinned endpoint is unavailable")
+	}
+	if atomic.LoadInt32(&p1.callCount) != 0 {
+		t.Fatalf("expected ep-1 not invoked when circuit open, got %d calls", atomic.LoadInt32(&p1.callCount))
+	}
+	if atomic.LoadInt32(&p2.callCount) != 0 {
+		t.Fatalf("expected ep-2 never invoked when ep-1 is pinned, got %d calls", atomic.LoadInt32(&p2.callCount))
+	}
+}
+
+func TestClusterInvoker_PreviousInteractionUnboundSingleVsMulti(t *testing.T) {
+	t.Run("single surviving endpoint after capability filter passes through", func(t *testing.T) {
+		logger := zap.NewNop()
+		stateStore := newMockStateStore()
+		cbManager := core.NewCircuitBreakerManager()
+
+		p1 := &countingProvider{name: "gemini"}
+		p2 := &countingProvider{name: "openai"}
+
+		ep1 := &core.Endpoint{
+			ID:               "ep-1",
+			Provider:         "gemini-a",
+			ProviderProtocol: string(core.ProtocolGemini),
+			Model:            "gemini-2.5-flash",
+			RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+			ProviderImpl:     p1,
+		}
+		// ep-2 does not support RequestTypeGeminiInteractions and will be dropped by CapabilityRouter.
+		ep2 := &core.Endpoint{
+			ID:               "ep-2",
+			Provider:         "openai-a",
+			ProviderProtocol: string(core.ProtocolOpenAI),
+			Model:            "gemini-2.5-flash",
+			RequestTypes:     []core.RequestType{core.RequestTypeChatCompletion},
+			ProviderImpl:     p2,
+		}
+
+		ci := NewClusterInvoker(
+			&mockDiscovery{endpoints: []*core.Endpoint{ep1, ep2}},
+			[]core.Router{
+				routers.NewPinnedEndpointRouter(),
+				&routers.CapabilityRouter{},
+				routers.NewCircuitBreakerRouter(cbManager, false, logger),
+				routers.NewPriorityRouter(logger),
+			},
+			map[string]core.LoadBalancer{"round_robin": &testRoundRobin{}},
+			&policy.RetryPolicy{Retry: 0, BaseMs: 1},
+			cbManager,
+			stateStore,
+			logger,
+			nil,
+		)
+
+		gctx := newTestGatewayContext()
+		defer core.ReleaseContext(gctx)
+		gctx.RequestType = core.RequestTypeGeminiInteractions
+		gctx.Model = "gemini-2.5-flash"
+		gctx.PreviousInteractionUnbound = true
+
+		err := ci.Invoke(gctx)
+		if err != nil {
+			t.Fatalf("expected single surviving endpoint to succeed, got %v", err)
+		}
+		if gctx.SelectedEndpoint == nil || gctx.SelectedEndpoint.ID != "ep-1" {
+			t.Fatalf("expected selected endpoint ep-1, got %v", gctx.SelectedEndpoint)
+		}
+		if atomic.LoadInt32(&p1.callCount) != 1 || atomic.LoadInt32(&p2.callCount) != 0 {
+			t.Fatalf("expected p1=1 p2=0, got p1=%d p2=%d", atomic.LoadInt32(&p1.callCount), atomic.LoadInt32(&p2.callCount))
+		}
+	})
+
+	t.Run("multiple surviving endpoints returns 404 even when one has circuit open", func(t *testing.T) {
+		logger := zap.NewNop()
+		stateStore := newMockStateStore()
+		cbManager := core.NewCircuitBreakerManager()
+
+		p1 := &countingProvider{name: "gemini"}
+		p2 := &countingProvider{name: "gemini"}
+
+		ep1 := &core.Endpoint{
+			ID:               "ep-1",
+			Provider:         "gemini-a",
+			ProviderProtocol: string(core.ProtocolGemini),
+			Model:            "gemini-2.5-flash",
+			RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+			ProviderImpl:     p1,
+		}
+		ep2 := &core.Endpoint{
+			ID:               "ep-2",
+			Provider:         "gemini-b",
+			ProviderProtocol: string(core.ProtocolGemini),
+			Model:            "gemini-2.5-flash",
+			RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+			ProviderImpl:     p2,
+		}
+
+		// Even with ep-1 open in circuit breaker, 404 check must occur before circuit_breaker runs.
+		cbManager.RecordRaw(ep1.ID, false, 10, 1, 1, 30*time.Second)
+		if cbManager.GetState(ep1.ID) != core.CircuitOpen {
+			t.Fatalf("expected ep-1 circuit open, got %v", cbManager.GetState(ep1.ID))
+		}
+
+		ci := NewClusterInvoker(
+			&mockDiscovery{endpoints: []*core.Endpoint{ep1, ep2}},
+			[]core.Router{
+				routers.NewPinnedEndpointRouter(),
+				&routers.CapabilityRouter{},
+				routers.NewCircuitBreakerRouter(cbManager, false, logger),
+				routers.NewPriorityRouter(logger),
+			},
+			map[string]core.LoadBalancer{"round_robin": &testRoundRobin{}},
+			&policy.RetryPolicy{Retry: 1, BaseMs: 1, ErrorCodes: []string{"500"}},
+			cbManager,
+			stateStore,
+			logger,
+			nil,
+		)
+
+		gctx := newTestGatewayContext()
+		defer core.ReleaseContext(gctx)
+		gctx.RequestType = core.RequestTypeGeminiInteractions
+		gctx.Model = "gemini-2.5-flash"
+		gctx.PreviousInteractionUnbound = true
+		gctx.Policy = &policy.Policy{
+			CircuitBreakPolicies: []*policy.CircuitBreakPolicy{
+				{
+					ID:                      "cb-instance",
+					Level:                   "INSTANCE",
+					SlidingWindowSize:       10,
+					MinCallsThreshold:       1,
+					FailureRateThreshold:    1,
+					WaitDurationInOpenState: 30000,
+				},
+			},
+			InvocationPolicy: &policy.InvocationPolicy{
+				FallbackPolicy: &policy.FallbackPolicy{Targets: []string{"gemini-2.5-pro"}},
+			},
+		}
+
+		err := ci.Invoke(gctx)
+		if err == nil {
+			t.Fatal("expected 404 InteractionHTTPError, got nil")
+		}
+		var httpErr *core.InteractionHTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("expected *core.InteractionHTTPError, got %T (%v)", err, err)
+		}
+		if httpErr.Code() != http.StatusNotFound {
+			t.Fatalf("expected HTTP status 404, got %d", httpErr.Code())
+		}
+		if gctx.FatalErr == nil {
+			t.Fatal("expected gctx.FatalErr != nil")
+		}
+		if core.CanFallbackModel(gctx, err) {
+			t.Fatal("expected CanFallbackModel == false for unbound multi-endpoint 404")
+		}
+		if atomic.LoadInt32(&p1.callCount) != 0 || atomic.LoadInt32(&p2.callCount) != 0 {
+			t.Fatalf("expected neither endpoint invoked, got p1=%d p2=%d", atomic.LoadInt32(&p1.callCount), atomic.LoadInt32(&p2.callCount))
+		}
+	})
+}
+
+type pinnedBodyErrorProvider struct {
+	name      string
+	failUntil int32
+	calls     atomic.Int32
+	seenKeys  []string
+	mu        sync.Mutex
+}
+
+func (p *pinnedBodyErrorProvider) Name() string            { return p.name }
+func (p *pinnedBodyErrorProvider) Type() core.ProviderType { return core.ProviderGemini }
+func (p *pinnedBodyErrorProvider) RequestTypes() []core.RequestType {
+	return []core.RequestType{core.RequestTypeGeminiInteractions}
+}
+func (p *pinnedBodyErrorProvider) Invoke(gctx *core.GatewayContext) error {
+	n := p.calls.Add(1)
+	if gctx.SelectedEndpoint != nil {
+		p.mu.Lock()
+		p.seenKeys = append(p.seenKeys, gctx.SelectedEndpoint.APIKey)
+		p.mu.Unlock()
+	}
+	if n <= p.failUntil {
+		gctx.UpstreamResponse = &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+		}
+		gctx.UpstreamBody = []byte(`{"error":{"code":500,"message":"upstream boom"}}`)
+		return errors.New("upstream error: status 500")
+	}
+	gctx.UpstreamResponse = &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+	}
+	gctx.UpstreamBody = []byte(`{"id":"int_retried","status":"completed"}`)
+	return nil
+}
+func (p *pinnedBodyErrorProvider) HealthCheck(context.Context) error { return nil }
+func (p *pinnedBodyErrorProvider) ValidateConfig() error             { return nil }
+
+func TestClusterInvoker_PinnedEndpointRetryPolicyPreservesUpstreamErrorAndTelemetry(t *testing.T) {
+	t.Run("single endpoint with ExcludeFailedEndpoint=true returns upstream 500 without backoff sleep", func(t *testing.T) {
+		logger := zap.NewNop()
+		stateStore := newMockStateStore()
+		cbManager := core.NewCircuitBreakerManager()
+		p1 := &pinnedBodyErrorProvider{name: "gemini", failUntil: 10}
+		ep1 := &core.Endpoint{
+			ID:               "ep-1",
+			Provider:         "google-a",
+			ProviderCode:     "google",
+			ProviderProtocol: string(core.ProtocolGemini),
+			Model:            "gemini-2.5-flash",
+			APIKey:           "key-a",
+			RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+			ProviderImpl:     p1,
+		}
+
+		ci := NewClusterInvoker(
+			&mockDiscovery{endpoints: []*core.Endpoint{ep1}},
+			[]core.Router{routers.NewPinnedEndpointRouter()},
+			map[string]core.LoadBalancer{"round_robin": &testRoundRobin{}},
+			&policy.RetryPolicy{Retry: 1, BackoffType: "fixed", BaseMs: 250, ErrorCodes: []string{"500"}},
+			cbManager,
+			stateStore,
+			logger,
+			nil,
+		)
+
+		gctx := newTestGatewayContext()
+		defer core.ReleaseContext(gctx)
+		gctx.RequestType = core.RequestTypeGeminiInteractions
+		gctx.Model = "gemini-2.5-flash"
+		gctx.PinEndpointRequired = true
+		gctx.PinnedEndpointID = "ep-1"
+		gctx.PinnedUpstreamKeyHash = core.HashUpstreamKey("key-a")
+
+		start := time.Now()
+		err := ci.Invoke(gctx)
+		elapsed := time.Since(start)
+
+		if err == nil || err.Error() != "upstream error: status 500" {
+			t.Fatalf("expected upstream 500 error, got %v", err)
+		}
+		if errors.Is(err, core.ErrNoAvailableEndpoint) || errors.Is(err, core.ErrFatalNoAvailableEndpoint) {
+			t.Fatalf("upstream 500 must not be masked by %v", err)
+		}
+		if gctx.FatalErr != nil {
+			t.Fatalf("expected gctx.FatalErr == nil, got %v", gctx.FatalErr)
+		}
+		if gctx.SelectedEndpoint == nil || gctx.SelectedEndpoint.ID != "ep-1" {
+			t.Fatalf("expected SelectedEndpoint ep-1 preserved, got %v", gctx.SelectedEndpoint)
+		}
+		if gctx.UpstreamResponse == nil || gctx.UpstreamResponse.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("expected UpstreamResponse 500 preserved, got %v", gctx.UpstreamResponse)
+		}
+		if string(gctx.UpstreamBody) != `{"error":{"code":500,"message":"upstream boom"}}` {
+			t.Fatalf("expected UpstreamBody preserved, got %q", gctx.UpstreamBody)
+		}
+		if gctx.AttemptCount != 1 {
+			t.Fatalf("expected 1 attempt, got %d", gctx.AttemptCount)
+		}
+		if elapsed >= 150*time.Millisecond {
+			t.Fatalf("expected zero unnecessary backoff sleep, elapsed=%v", elapsed)
+		}
+	})
+
+	t.Run("multi endpoint with ExcludeFailedEndpoint=true returns upstream 500 without drifting or sleeping", func(t *testing.T) {
+		logger := zap.NewNop()
+		stateStore := newMockStateStore()
+		cbManager := core.NewCircuitBreakerManager()
+		p1 := &pinnedBodyErrorProvider{name: "gemini", failUntil: 10}
+		p2 := &pinnedBodyErrorProvider{name: "gemini", failUntil: 0}
+		ep1 := &core.Endpoint{
+			ID:               "ep-1",
+			Provider:         "google-a",
+			ProviderCode:     "google",
+			ProviderProtocol: string(core.ProtocolGemini),
+			Model:            "gemini-2.5-flash",
+			APIKey:           "key-a",
+			RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+			ProviderImpl:     p1,
+		}
+		ep2 := &core.Endpoint{
+			ID:               "ep-2",
+			Provider:         "google-b",
+			ProviderCode:     "google",
+			ProviderProtocol: string(core.ProtocolGemini),
+			Model:            "gemini-2.5-flash",
+			APIKey:           "key-b",
+			RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+			ProviderImpl:     p2,
+		}
+
+		ci := NewClusterInvoker(
+			&mockDiscovery{endpoints: []*core.Endpoint{ep1, ep2}},
+			[]core.Router{routers.NewPinnedEndpointRouter()},
+			map[string]core.LoadBalancer{"round_robin": &testRoundRobin{}},
+			&policy.RetryPolicy{Retry: 2, BackoffType: "fixed", BaseMs: 250, ErrorCodes: []string{"500"}},
+			cbManager,
+			stateStore,
+			logger,
+			nil,
+		)
+
+		gctx := newTestGatewayContext()
+		defer core.ReleaseContext(gctx)
+		gctx.RequestType = core.RequestTypeGeminiInteractions
+		gctx.Model = "gemini-2.5-flash"
+		gctx.PinEndpointRequired = true
+		gctx.PinnedEndpointID = "ep-1"
+		gctx.PinnedUpstreamKeyHash = core.HashUpstreamKey("key-a")
+
+		start := time.Now()
+		err := ci.Invoke(gctx)
+		elapsed := time.Since(start)
+
+		if err == nil || err.Error() != "upstream error: status 500" {
+			t.Fatalf("expected upstream 500 error, got %v", err)
+		}
+		if gctx.SelectedEndpoint == nil || gctx.SelectedEndpoint.ID != "ep-1" {
+			t.Fatalf("expected SelectedEndpoint ep-1 preserved, got %v", gctx.SelectedEndpoint)
+		}
+		if gctx.UpstreamResponse == nil || gctx.UpstreamResponse.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("expected UpstreamResponse 500 preserved, got %v", gctx.UpstreamResponse)
+		}
+		if string(gctx.UpstreamBody) != `{"error":{"code":500,"message":"upstream boom"}}` {
+			t.Fatalf("expected UpstreamBody preserved, got %q", gctx.UpstreamBody)
+		}
+		if p2.calls.Load() != 0 {
+			t.Fatalf("expected unpinned ep-2 never called, got %d", p2.calls.Load())
+		}
+		if elapsed >= 150*time.Millisecond {
+			t.Fatalf("expected zero unnecessary backoff sleep, elapsed=%v", elapsed)
+		}
+	})
+
+	t.Run("cross-model pinned with ExcludeFailedEndpoint=true preserves upstream 500 and telemetry when matching key exhausted", func(t *testing.T) {
+		logger := zap.NewNop()
+		stateStore := newMockStateStore()
+		cbManager := core.NewCircuitBreakerManager()
+		p1 := &pinnedBodyErrorProvider{name: "gemini", failUntil: 10}
+		p2 := &pinnedBodyErrorProvider{name: "gemini", failUntil: 0}
+		ep1 := &core.Endpoint{
+			ID:               "ep-pro-a",
+			Provider:         "google-a",
+			ProviderCode:     "google",
+			ProviderProtocol: string(core.ProtocolGemini),
+			Model:            "gemini-2.5-pro",
+			APIKey:           "key-a",
+			RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+			ProviderImpl:     p1,
+		}
+		ep2 := &core.Endpoint{
+			ID:               "ep-pro-b",
+			Provider:         "google-b",
+			ProviderCode:     "google",
+			ProviderProtocol: string(core.ProtocolGemini),
+			Model:            "gemini-2.5-pro",
+			APIKey:           "key-b",
+			RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+			ProviderImpl:     p2,
+		}
+
+		ci := NewClusterInvoker(
+			&mockDiscovery{endpoints: []*core.Endpoint{ep1, ep2}},
+			[]core.Router{routers.NewPinnedEndpointRouter()},
+			map[string]core.LoadBalancer{"round_robin": &testRoundRobin{}},
+			&policy.RetryPolicy{Retry: 2, BackoffType: "fixed", BaseMs: 250, ErrorCodes: []string{"500"}},
+			cbManager,
+			stateStore,
+			logger,
+			nil,
+		)
+
+		gctx := newTestGatewayContext()
+		defer core.ReleaseContext(gctx)
+		gctx.RequestType = core.RequestTypeGeminiInteractions
+		gctx.Model = "gemini-2.5-pro"
+		gctx.PinEndpointRequired = true
+		gctx.PinnedProviderCode = "google"
+		gctx.PinnedUpstreamKeyHash = core.HashUpstreamKey("key-a")
+
+		err := ci.Invoke(gctx)
+		if err == nil || err.Error() != "upstream error: status 500" {
+			t.Fatalf("expected upstream 500 error, got %v", err)
+		}
+		if gctx.SelectedEndpoint == nil || gctx.SelectedEndpoint.ID != "ep-pro-a" {
+			t.Fatalf("expected SelectedEndpoint ep-pro-a preserved, got %v", gctx.SelectedEndpoint)
+		}
+		if gctx.UpstreamResponse == nil || gctx.UpstreamResponse.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("expected UpstreamResponse 500 preserved, got %v", gctx.UpstreamResponse)
+		}
+		if string(gctx.UpstreamBody) != `{"error":{"code":500,"message":"upstream boom"}}` {
+			t.Fatalf("expected UpstreamBody preserved, got %q", gctx.UpstreamBody)
+		}
+		if p2.calls.Load() != 0 {
+			t.Fatalf("expected unpinned key-b ep-pro-b never called, got %d", p2.calls.Load())
+		}
+	})
+
+	t.Run("cross-model pinned with backup same-key endpoint circuit open restores initial 500 telemetry", func(t *testing.T) {
+		logger := zap.NewNop()
+		stateStore := newMockStateStore()
+		cbManager := core.NewCircuitBreakerManager()
+		p1 := &pinnedBodyErrorProvider{name: "gemini", failUntil: 10}
+		p2 := &pinnedBodyErrorProvider{name: "gemini", failUntil: 0}
+		ep1 := &core.Endpoint{
+			ID:               "ep-pro-a1",
+			Provider:         "google-a1",
+			ProviderCode:     "google",
+			ProviderProtocol: string(core.ProtocolGemini),
+			Model:            "gemini-2.5-pro",
+			APIKey:           "key-a",
+			RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+			ProviderImpl:     p1,
+		}
+		ep2 := &core.Endpoint{
+			ID:               "ep-pro-a2",
+			Provider:         "google-a2",
+			ProviderCode:     "google",
+			ProviderProtocol: string(core.ProtocolGemini),
+			Model:            "gemini-2.5-pro",
+			APIKey:           "key-a",
+			RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+			ProviderImpl:     p2,
+		}
+		// Open ep-pro-a2 circuit breaker before invocation.
+		cbManager.RecordRaw(ep2.ID, false, 10, 1, 1, 30*time.Second)
+
+		ci := NewClusterInvoker(
+			&mockDiscovery{endpoints: []*core.Endpoint{ep1, ep2}},
+			[]core.Router{
+				routers.NewPinnedEndpointRouter(),
+				routers.NewCircuitBreakerRouter(cbManager, false, logger),
+			},
+			map[string]core.LoadBalancer{"round_robin": &testRoundRobin{}},
+			&policy.RetryPolicy{Retry: 2, BackoffType: "fixed", BaseMs: 1, ErrorCodes: []string{"500"}},
+			cbManager,
+			stateStore,
+			logger,
+			nil,
+		)
+
+		gctx := newTestGatewayContext()
+		defer core.ReleaseContext(gctx)
+		gctx.RequestType = core.RequestTypeGeminiInteractions
+		gctx.Model = "gemini-2.5-pro"
+		gctx.PinEndpointRequired = true
+		gctx.PinnedProviderCode = "google"
+		gctx.PinnedUpstreamKeyHash = core.HashUpstreamKey("key-a")
+		gctx.Policy = &policy.Policy{
+			CircuitBreakPolicies: []*policy.CircuitBreakPolicy{
+				{
+					ID:                      "cb-instance",
+					Level:                   "INSTANCE",
+					SlidingWindowSize:       10,
+					MinCallsThreshold:       1,
+					FailureRateThreshold:    1,
+					WaitDurationInOpenState: 30000,
+				},
+			},
+		}
+
+		err := ci.Invoke(gctx)
+		if err == nil || err.Error() != "upstream error: status 500" {
+			t.Fatalf("expected upstream 500 error restored after backup breaker open, got %v", err)
+		}
+		if gctx.SelectedEndpoint == nil || gctx.SelectedEndpoint.ID != "ep-pro-a1" {
+			t.Fatalf("expected SelectedEndpoint ep-pro-a1 restored, got %v", gctx.SelectedEndpoint)
+		}
+		if gctx.UpstreamResponse == nil || gctx.UpstreamResponse.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("expected UpstreamResponse 500 restored, got %v", gctx.UpstreamResponse)
+		}
+		if string(gctx.UpstreamBody) != `{"error":{"code":500,"message":"upstream boom"}}` {
+			t.Fatalf("expected UpstreamBody restored, got %q", gctx.UpstreamBody)
+		}
+		if p2.calls.Load() != 0 {
+			t.Fatalf("expected circuit-open backup never called, got %d", p2.calls.Load())
+		}
+	})
+
+	t.Run("pinned endpoint with ExcludeFailedEndpoint=false retries same pinned endpoint without drifting to shared-ID peer", func(t *testing.T) {
+		logger := zap.NewNop()
+		stateStore := newMockStateStore()
+		cbManager := core.NewCircuitBreakerManager()
+		pA := &pinnedBodyErrorProvider{name: "gemini", failUntil: 1}
+		pB := &pinnedBodyErrorProvider{name: "gemini", failUntil: 0}
+		epA := &core.Endpoint{
+			ID:               "ep-shared",
+			Provider:         "google",
+			ProviderCode:     "google",
+			ProviderProtocol: string(core.ProtocolGemini),
+			Model:            "gemini-2.5-flash",
+			APIKey:           "key-a",
+			RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+			ProviderImpl:     pA,
+		}
+		epB := &core.Endpoint{
+			ID:               "ep-shared",
+			Provider:         "google",
+			ProviderCode:     "google",
+			ProviderProtocol: string(core.ProtocolGemini),
+			Model:            "gemini-2.5-flash",
+			APIKey:           "key-b",
+			RequestTypes:     []core.RequestType{core.RequestTypeGeminiInteractions},
+			ProviderImpl:     pB,
+		}
+
+		excludeFalse := false
+		ci := NewClusterInvoker(
+			&mockDiscovery{endpoints: []*core.Endpoint{epA, epB}},
+			[]core.Router{routers.NewPinnedEndpointRouter()},
+			map[string]core.LoadBalancer{"round_robin": &testRoundRobin{}},
+			&policy.RetryPolicy{
+				Retry:                 1,
+				BackoffType:           "fixed",
+				BaseMs:                1,
+				ErrorCodes:            []string{"500"},
+				ExcludeFailedEndpoint: &excludeFalse,
+			},
+			cbManager,
+			stateStore,
+			logger,
+			nil,
+		)
+
+		gctx := newTestGatewayContext()
+		defer core.ReleaseContext(gctx)
+		gctx.RequestType = core.RequestTypeGeminiInteractions
+		gctx.Model = "gemini-2.5-flash"
+		gctx.PinEndpointRequired = true
+		gctx.PinnedEndpointID = "ep-shared"
+		gctx.PinnedUpstreamKeyHash = core.HashUpstreamKey("key-a")
+
+		err := ci.Invoke(gctx)
+		if err != nil {
+			t.Fatalf("expected retry on pinned epA to succeed, got %v", err)
+		}
+		if gctx.AttemptCount != 2 {
+			t.Fatalf("expected 2 attempts, got %d", gctx.AttemptCount)
+		}
+		if pA.calls.Load() != 2 {
+			t.Fatalf("expected epA called 2 times, got %d", pA.calls.Load())
+		}
+		if pB.calls.Load() != 0 {
+			t.Fatalf("expected epB (key-b) called 0 times, got %d", pB.calls.Load())
+		}
+		if gctx.SelectedEndpoint == nil || gctx.SelectedEndpoint.APIKey != "key-a" {
+			t.Fatalf("expected SelectedEndpoint APIKey key-a, got %v", gctx.SelectedEndpoint)
+		}
+	})
 }

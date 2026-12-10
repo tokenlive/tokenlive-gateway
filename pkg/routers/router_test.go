@@ -530,3 +530,196 @@ func TestCircuitBreakerRouter_OutlierMaxPercentLimit_TimeOrdered(t *testing.T) {
 	assert.Equal(t, "ep4", result[2].ID)
 	assert.Equal(t, "ep5", result[3].ID)
 }
+
+func TestCircuitBreakerRouter_PinnedEndpointBypassesOutlierMaxPercent(t *testing.T) {
+	logger := mustNewLogger(t)
+	cbm := core.NewCircuitBreakerManager()
+	r := NewCircuitBreakerRouter(cbm, false, logger)
+	ep1 := newEndpoint("ep1", "gemini", "gemini-2.5-flash", nil, nil)
+
+	cbm.RecordRaw("ep1", false, 10, 1, 1, 30*time.Second)
+	require.Equal(t, core.CircuitOpen, cbm.GetState("ep1"))
+
+	pol := &policy.Policy{
+		CircuitBreakPolicies: []*policy.CircuitBreakPolicy{
+			{
+				Level:                   "INSTANCE",
+				SlidingWindowSize:       10,
+				MinCallsThreshold:       1,
+				OutlierMaxPercent:       50,
+				WaitDurationInOpenState: 30000,
+			},
+		},
+	}
+
+	t.Run("PinEndpointRequired=true blocks OPEN single endpoint even with OutlierMaxPercent=50", func(t *testing.T) {
+		gctx := newGctx(core.RequestTypeGeminiInteractions)
+		gctx.Policy = pol
+		gctx.PinEndpointRequired = true
+
+		result := r.Route(gctx, []*core.Endpoint{ep1})
+		assert.Empty(t, result)
+	})
+
+	t.Run("PinEndpointRequired=false retains OutlierMaxPercent release behavior", func(t *testing.T) {
+		gctx := newGctx(core.RequestTypeGeminiInteractions)
+		gctx.Policy = pol
+		gctx.PinEndpointRequired = false
+
+		result := r.Route(gctx, []*core.Endpoint{ep1})
+		require.Len(t, result, 1)
+		assert.Equal(t, "ep1", result[0].ID)
+	})
+}
+
+// ===== PinnedEndpointRouter 测试 =====
+
+func TestPinnedEndpointRouter(t *testing.T) {
+	r := NewPinnedEndpointRouter()
+	assert.Equal(t, "pinned_endpoint", r.Name())
+	var _ core.Router = r
+
+	assert.Equal(t, "", core.HashUpstreamKey(""))
+	assert.Len(t, core.HashUpstreamKey("key-a"), 64)
+
+	t.Run("PinEndpointRequired=false passes all endpoints unchanged", func(t *testing.T) {
+		gctx := newGctx(core.RequestTypeGeminiInteractions)
+		gctx.PinEndpointRequired = false
+		gctx.PinnedEndpointID = "ep-2"
+
+		ep1 := newEndpoint("ep-1", "gemini", "gemini-2.5-flash", nil, nil)
+		ep2 := newEndpoint("ep-2", "gemini", "gemini-2.5-flash", nil, nil)
+
+		got := r.Route(gctx, []*core.Endpoint{ep1, ep2})
+		require.Len(t, got, 2)
+		assert.Equal(t, "ep-1", got[0].ID)
+		assert.Equal(t, "ep-2", got[1].ID)
+	})
+
+	t.Run("PinEndpointRequired=true with PinnedEndpointID retains only matching endpoint", func(t *testing.T) {
+		ep1 := newEndpoint("ep-1", "gemini", "gemini-2.5-flash", nil, nil)
+		ep2 := newEndpoint("ep-2", "gemini", "gemini-2.5-flash", nil, nil)
+		ep3 := newEndpoint("ep-3", "gemini", "gemini-2.5-flash", nil, nil)
+
+		gctx := newGctx(core.RequestTypeGeminiInteractions)
+		gctx.PinEndpointRequired = true
+		gctx.PinnedEndpointID = "ep-2"
+
+		got := r.Route(gctx, []*core.Endpoint{ep1, ep2, ep3})
+		require.Len(t, got, 1)
+		assert.Equal(t, "ep-2", got[0].ID)
+
+		gctxMissing := newGctx(core.RequestTypeGeminiInteractions)
+		gctxMissing.PinEndpointRequired = true
+		gctxMissing.PinnedEndpointID = "ep-2"
+
+		gotMissing := r.Route(gctxMissing, []*core.Endpoint{ep1, ep3})
+		assert.Empty(t, gotMissing)
+	})
+
+	t.Run("PinEndpointRequired=true with PinnedProviderCode and PinnedUpstreamKeyHash filters cross-model", func(t *testing.T) {
+		epMatchProviderCode := &core.Endpoint{
+			ID:           "ep-1",
+			Provider:     "other-name",
+			ProviderCode: "gemini-main",
+			APIKey:       "key-a",
+		}
+		epFallbackProvider := &core.Endpoint{
+			ID:           "ep-2",
+			Provider:     "gemini-main",
+			ProviderCode: "",
+			APIKey:       "key-a",
+		}
+		epWrongKey := &core.Endpoint{
+			ID:           "ep-3",
+			Provider:     "gemini-main",
+			ProviderCode: "gemini-main",
+			APIKey:       "key-b",
+		}
+		epDifferentProviderCode := &core.Endpoint{
+			ID:           "ep-4",
+			Provider:     "gemini-main",
+			ProviderCode: "gemini-alt",
+			APIKey:       "key-a",
+		}
+		epDifferentProvider := &core.Endpoint{
+			ID:       "ep-5",
+			Provider: "gemini-other",
+			APIKey:   "key-a",
+		}
+
+		gctx := newGctx(core.RequestTypeGeminiInteractions)
+		gctx.PinEndpointRequired = true
+		gctx.PinnedProviderCode = "gemini-main"
+		gctx.PinnedUpstreamKeyHash = core.HashUpstreamKey("key-a")
+
+		got := r.Route(gctx, []*core.Endpoint{
+			epMatchProviderCode,
+			epFallbackProvider,
+			epWrongKey,
+			epDifferentProviderCode,
+			epDifferentProvider,
+		})
+		require.Len(t, got, 2)
+		assert.Equal(t, "ep-1", got[0].ID)
+		assert.Equal(t, "ep-2", got[1].ID)
+	})
+
+	t.Run("PinEndpointRequired=true with PinnedEndpointID and PinnedUpstreamKeyHash disambiguates shared EndpointID", func(t *testing.T) {
+		epKeyA := &core.Endpoint{
+			ID:           "ep-shared",
+			Provider:     "google",
+			ProviderCode: "google",
+			APIKey:       "key-a",
+		}
+		epKeyB := &core.Endpoint{
+			ID:           "ep-shared",
+			Provider:     "google",
+			ProviderCode: "google",
+			APIKey:       "key-b",
+		}
+
+		gctxA := newGctx(core.RequestTypeGeminiInteractions)
+		gctxA.PinEndpointRequired = true
+		gctxA.PinnedEndpointID = "ep-shared"
+		gctxA.PinnedUpstreamKeyHash = core.HashUpstreamKey("key-a")
+
+		gotA := r.Route(gctxA, []*core.Endpoint{epKeyA, epKeyB})
+		require.Len(t, gotA, 1)
+		assert.Equal(t, "key-a", gotA[0].APIKey)
+
+		gctxB := newGctx(core.RequestTypeGeminiInteractions)
+		gctxB.PinEndpointRequired = true
+		gctxB.PinnedEndpointID = "ep-shared"
+		gctxB.PinnedUpstreamKeyHash = core.HashUpstreamKey("key-b")
+
+		gotB := r.Route(gctxB, []*core.Endpoint{epKeyA, epKeyB})
+		require.Len(t, gotB, 1)
+		assert.Equal(t, "key-b", gotB[0].APIKey)
+
+		gctxMissing := newGctx(core.RequestTypeGeminiInteractions)
+		gctxMissing.PinEndpointRequired = true
+		gctxMissing.PinnedEndpointID = "ep-shared"
+		gctxMissing.PinnedUpstreamKeyHash = core.HashUpstreamKey("key-missing")
+
+		gotMissing := r.Route(gctxMissing, []*core.Endpoint{epKeyA, epKeyB})
+		assert.Empty(t, gotMissing)
+
+		// Empty PinnedUpstreamKeyHash remains backward-compatible.
+		gctxCompat := newGctx(core.RequestTypeGeminiInteractions)
+		gctxCompat.PinEndpointRequired = true
+		gctxCompat.PinnedEndpointID = "ep-shared"
+
+		gotCompat := r.Route(gctxCompat, []*core.Endpoint{epKeyA, epKeyB})
+		require.Len(t, gotCompat, 2)
+	})
+
+	t.Run("PinEndpointRequired=true with empty pin identifiers fails closed", func(t *testing.T) {
+		ep1 := newEndpoint("ep-1", "gemini", "gemini-2.5-flash", nil, nil)
+		gctx := newGctx(core.RequestTypeGeminiInteractions)
+		gctx.PinEndpointRequired = true
+
+		got := r.Route(gctx, []*core.Endpoint{ep1})
+		assert.Empty(t, got)
+	})
+}

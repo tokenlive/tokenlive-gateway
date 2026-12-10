@@ -43,6 +43,12 @@ func snapshotUsage(gctx *core.GatewayContext) usageSettlement {
 }
 
 func backfillStreamUsage(gctx *core.GatewayContext) {
+	if gctx.InteractionBackground || gctx.InteractionUsageSettled {
+		return
+	}
+	if gctx.RequestType == core.RequestTypeGeminiInteractions && gctx.InteractionOp != "" && gctx.InteractionOp != core.InteractionOpCreate {
+		return
+	}
 	// Stream aborted without usage: estimate tokens from transmitted chars
 	if gctx.IsStream && gctx.OutputTokens == 0 && gctx.TransmittedChars > 0 {
 		ratio := 0.6 // default

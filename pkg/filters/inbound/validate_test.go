@@ -257,3 +257,141 @@ func TestValidateFilter_GeminiGenerateContent(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateFilter_GeminiInteractions(t *testing.T) {
+	knownModels := map[string]bool{"gemini-2.5-flash": true}
+	validator := mockModelValidator(func(ctx context.Context, model string, tenant string, userID string) (bool, error) {
+		return knownModels[model], nil
+	})
+	f := NewValidateFilter(validator)
+
+	boolFalse := false
+	boolTrue := true
+
+	t.Run("create rejects agent without model with explicit unsupported message", func(t *testing.T) {
+		gctx := &core.GatewayContext{
+			RequestType:   core.RequestTypeGeminiInteractions,
+			InteractionOp: core.InteractionOpCreate,
+			RawBody:       []byte(`{"agent":"deep-research-v1","input":"hi"}`),
+		}
+		err := f.OnRequest(gctx)
+		if err == nil {
+			t.Fatal("expected error for agent request without model")
+		}
+		if getHTTPErrorCode(err) != http.StatusBadRequest {
+			t.Fatalf("expected status 400, got %d", getHTTPErrorCode(err))
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "agent") || !strings.Contains(strings.ToLower(err.Error()), "not supported") {
+			t.Fatalf("expected explicit agent unsupported message, got %q", err.Error())
+		}
+	})
+
+	createCases := []struct {
+		name       string
+		body       string
+		store      *bool
+		background bool
+		wantErr    bool
+	}{
+		{
+			name:    "missing input",
+			body:    `{"model":"gemini-2.5-flash"}`,
+			wantErr: true,
+		},
+		{
+			name:    "empty string input",
+			body:    `{"model":"gemini-2.5-flash","input":""}`,
+			wantErr: true,
+		},
+		{
+			name:    "empty array input",
+			body:    `{"model":"gemini-2.5-flash","input":[]}`,
+			wantErr: true,
+		},
+		{
+			name:    "null input",
+			body:    `{"model":"gemini-2.5-flash","input":null}`,
+			wantErr: true,
+		},
+		{
+			name:       "background true with store false",
+			body:       `{"model":"gemini-2.5-flash","input":"hi","background":true,"store":false}`,
+			store:      &boolFalse,
+			background: true,
+			wantErr:    true,
+		},
+		{
+			name:    "valid string input",
+			body:    `{"model":"gemini-2.5-flash","input":"hi"}`,
+			wantErr: false,
+		},
+		{
+			name:    "valid array input",
+			body:    `{"model":"gemini-2.5-flash","input":[{"type":"text","text":"hi"}]}`,
+			wantErr: false,
+		},
+		{
+			name:       "valid background true with store true",
+			body:       `{"model":"gemini-2.5-flash","input":"hi","background":true,"store":true}`,
+			store:      &boolTrue,
+			background: true,
+			wantErr:    false,
+		},
+	}
+
+	for _, tc := range createCases {
+		t.Run("create_"+tc.name, func(t *testing.T) {
+			gctx := &core.GatewayContext{
+				Model:                 "gemini-2.5-flash",
+				RequestType:           core.RequestTypeGeminiInteractions,
+				InteractionOp:         core.InteractionOpCreate,
+				InteractionStore:      tc.store,
+				InteractionBackground: tc.background,
+				RawBody:               []byte(tc.body),
+			}
+			err := f.OnRequest(gctx)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected validation error, got nil")
+				}
+				if getHTTPErrorCode(err) != http.StatusBadRequest {
+					t.Fatalf("expected status 400, got %d", getHTTPErrorCode(err))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected no error, got %v", err)
+			}
+		})
+	}
+
+	for _, op := range []core.InteractionOp{core.InteractionOpGet, core.InteractionOpCancel, core.InteractionOpDelete} {
+		t.Run(string(op)+"_with_id_passes", func(t *testing.T) {
+			gctx := &core.GatewayContext{
+				Model:         "gemini-2.5-flash",
+				RequestType:   core.RequestTypeGeminiInteractions,
+				InteractionOp: op,
+				InteractionID: "int_1",
+			}
+			if err := f.OnRequest(gctx); err != nil {
+				t.Fatalf("expected no error, got %v", err)
+			}
+		})
+
+		t.Run(string(op)+"_empty_id_fails", func(t *testing.T) {
+			gctx := &core.GatewayContext{
+				Model:         "gemini-2.5-flash",
+				RequestType:   core.RequestTypeGeminiInteractions,
+				InteractionOp: op,
+				InteractionID: "",
+			}
+			err := f.OnRequest(gctx)
+			if err == nil {
+				t.Fatal("expected error for empty InteractionID")
+			}
+			if getHTTPErrorCode(err) != http.StatusBadRequest {
+				t.Fatalf("expected status 400, got %d", getHTTPErrorCode(err))
+			}
+		})
+	}
+}

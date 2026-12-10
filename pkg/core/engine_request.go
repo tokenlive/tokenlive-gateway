@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"strings"
 )
@@ -11,7 +12,8 @@ import (
 // parseRequest parses the HTTP request.
 func (e *Engine) parseRequest(gctx *GatewayContext) error {
 	// Resolve RequestType
-	gctx.RequestType = resolveRequestType(gctx.Request.URL.Path)
+	rawPath := rawOrEscapedPath(gctx.Request.URL)
+	gctx.RequestType = resolveRequestType(rawPath)
 
 	// 1. Extract API Key and User ID
 	apiKey := gctx.Request.Header.Get("X-API-Key")
@@ -30,8 +32,14 @@ func (e *Engine) parseRequest(gctx *GatewayContext) error {
 		if apiKey == "" {
 			apiKey = gctx.Request.Header.Get("x-api-key")
 		}
-		if apiKey == "" {
+		if apiKey == "" && gctx.Request.URL != nil {
 			apiKey = gctx.Request.URL.Query().Get("api_key")
+		}
+		if apiKey == "" && (gctx.RequestType == RequestTypeGeminiGenerateContent || gctx.RequestType == RequestTypeGeminiInteractions) {
+			apiKey = gctx.Request.Header.Get("x-goog-api-key")
+			if apiKey == "" && gctx.Request.URL != nil {
+				apiKey = gctx.Request.URL.Query().Get("key")
+			}
 		}
 	}
 	gctx.APIKey = apiKey
@@ -48,14 +56,21 @@ func (e *Engine) parseRequest(gctx *GatewayContext) error {
 	}
 
 	// Extract model and stream
-	if gctx.RequestType == RequestTypeGeminiGenerateContent {
+	switch gctx.RequestType {
+	case RequestTypeGeminiGenerateContent:
 		gctx.Model = extractGeminiModelFromPath(gctx.Request.URL.Path)
 		gctx.OriginalModel = gctx.Model
 		gctx.IsStream = isGeminiStreamPath(gctx.Request.URL.Path)
-	} else if len(gctx.RawBody) > 0 {
-		gctx.Model = e.extractModel(gctx.RawBody)
-		gctx.OriginalModel = gctx.Model
-		gctx.IsStream = e.extractStream(gctx.RawBody)
+	case RequestTypeGeminiInteractions:
+		if err := parseGeminiInteractionsRequest(gctx, rawPath); err != nil {
+			return err
+		}
+	default:
+		if len(gctx.RawBody) > 0 {
+			gctx.Model = e.extractModel(gctx.RawBody)
+			gctx.OriginalModel = gctx.Model
+			gctx.IsStream = e.extractStream(gctx.RawBody)
+		}
 	}
 
 	return nil
@@ -126,6 +141,8 @@ func (e *Engine) extractStream(body []byte) bool {
 // resolveRequestType maps URL path to RequestType.
 func resolveRequestType(path string) RequestType {
 	switch {
+	case isGeminiInteractionsPath(path):
+		return RequestTypeGeminiInteractions
 	case isGeminiGenerateContentPath(path):
 		return RequestTypeGeminiGenerateContent
 	case strings.HasSuffix(path, "/chat/completions"):
@@ -172,4 +189,121 @@ func extractGeminiModelFromPath(path string) string {
 		return modelWithMethod
 	}
 	return model
+}
+
+func rawOrEscapedPath(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := u.EscapedPath(); p != "" {
+		return p
+	}
+	return u.Path
+}
+
+func interactionsSubpath(path string) (string, bool) {
+	switch {
+	case path == "/v1/interactions":
+		return "", true
+	case strings.HasPrefix(path, "/v1/interactions/"):
+		return strings.TrimPrefix(path, "/v1/interactions/"), true
+	case path == "/v1beta/interactions":
+		return "", true
+	case strings.HasPrefix(path, "/v1beta/interactions/"):
+		return strings.TrimPrefix(path, "/v1beta/interactions/"), true
+	default:
+		return "", false
+	}
+}
+
+func isGeminiInteractionsPath(path string) bool {
+	_, ok := interactionsSubpath(path)
+	return ok
+}
+
+func parseGeminiInteractionsRequest(gctx *GatewayContext, rawPath string) error {
+	subpath, ok := interactionsSubpath(rawPath)
+	if !ok {
+		return fmt.Errorf("invalid interactions path: %s", rawPath)
+	}
+
+	method := gctx.Request.Method
+	if subpath == "" {
+		if method != http.MethodPost {
+			return fmt.Errorf("unsupported interactions operation: %s %s", method, rawPath)
+		}
+		gctx.InteractionOp = InteractionOpCreate
+		if len(gctx.RawBody) > 0 {
+			var req struct {
+				Model                 string `json:"model"`
+				Agent                 string `json:"agent"`
+				Stream                bool   `json:"stream"`
+				PreviousInteractionID string `json:"previous_interaction_id"`
+				Store                 *bool  `json:"store"`
+				Background            bool   `json:"background"`
+			}
+			if err := json.Unmarshal(gctx.RawBody, &req); err == nil {
+				if strings.TrimSpace(req.Agent) != "" && strings.TrimSpace(req.Model) == "" {
+					return NewInteractionHTTPError(http.StatusBadRequest, "agent interactions are not supported; model is required")
+				}
+				gctx.Model = req.Model
+				gctx.OriginalModel = req.Model
+				gctx.IsStream = req.Stream
+				gctx.PreviousInteractionID = req.PreviousInteractionID
+				gctx.InteractionStore = req.Store
+				gctx.InteractionBackground = req.Background
+			}
+		}
+		return nil
+	}
+
+	if strings.HasSuffix(subpath, "/cancel") {
+		rawID := strings.TrimSuffix(subpath, "/cancel")
+		if rawID == "" || strings.Contains(rawID, "/") || method != http.MethodPost {
+			return fmt.Errorf("unsupported interactions operation: %s %s", method, rawPath)
+		}
+		id, err := parseInteractionID(rawID)
+		if err != nil {
+			return err
+		}
+		gctx.InteractionOp = InteractionOpCancel
+		gctx.InteractionID = id
+		gctx.IsStream = false
+		return nil
+	}
+
+	if strings.Contains(subpath, "/") {
+		return fmt.Errorf("unsupported interactions path: %s %s", method, rawPath)
+	}
+	id, err := parseInteractionID(subpath)
+	if err != nil {
+		return err
+	}
+	switch method {
+	case http.MethodGet:
+		gctx.InteractionOp = InteractionOpGet
+		gctx.InteractionID = id
+		if gctx.Request.URL != nil {
+			gctx.IsStream = strings.EqualFold(gctx.Request.URL.Query().Get("stream"), "true")
+		}
+		return nil
+	case http.MethodDelete:
+		gctx.InteractionOp = InteractionOpDelete
+		gctx.InteractionID = id
+		gctx.IsStream = false
+		return nil
+	default:
+		return fmt.Errorf("unsupported interactions operation: %s %s", method, rawPath)
+	}
+}
+
+func parseInteractionID(raw string) (string, error) {
+	id, err := url.PathUnescape(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid interaction id: %w", err)
+	}
+	if id == "" || id == "." || id == ".." {
+		return "", fmt.Errorf("invalid interaction id: %q", id)
+	}
+	return id, nil
 }

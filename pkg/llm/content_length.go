@@ -27,6 +27,11 @@ func ExtractContentLength(protocol string, data string) int {
 					} `json:"parts"`
 				} `json:"content"`
 			} `json:"candidates"`
+			EventType string `json:"event_type"`
+			Delta     *struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"delta"`
 		}
 		if err := json.Unmarshal([]byte(data), &payload); err == nil {
 			total := 0
@@ -35,7 +40,12 @@ func ExtractContentLength(protocol string, data string) int {
 					total += len(p.Text)
 				}
 			}
-			return total
+			if total > 0 {
+				return total
+			}
+			if payload.Delta != nil && payload.Delta.Text != "" {
+				return len(payload.Delta.Text)
+			}
 		}
 	default: // Parse using OpenAI format by default
 		var payload struct {

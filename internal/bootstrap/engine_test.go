@@ -170,3 +170,40 @@ func TestDynamicEndpointAdapterPreservesCapacity(t *testing.T) {
 	assert.EqualValues(t, 32768, endpoints[1].ContextLength)
 	assert.EqualValues(t, 4096, endpoints[1].MaxOutputTokens)
 }
+
+func TestBuildFromRelationalConfigAddsGeminiInteractionsPipelineAndProviderCaps(t *testing.T) {
+	cfg := &config.GatewayConfig{
+		Models: map[string]config.ModelConfig{
+			"gemini-2.5-flash": {
+				RequestTypes: []string{"gemini_generate_content", "gemini_interactions"},
+				Endpoints: []config.EndpointConfig{
+					{Provider: "google-main", URL: "https://generativelanguage.googleapis.com/v1beta"},
+				},
+			},
+		},
+		Providers: map[string]config.ProviderConfig{
+			"google-main": {Protocol: "gemini"},
+		},
+	}
+
+	engineConfig, _, providers, _ := BuildFromRelationalConfig(cfg, true)
+
+	pipeline, ok := engineConfig.Pipelines["gemini_interactions"]
+	require.True(t, ok, "expected default gemini_interactions pipeline")
+	assert.Equal(t, []core.RequestType{core.RequestTypeGeminiInteractions}, pipeline.RequestTypes)
+	assert.Equal(t, []string{"pinned_endpoint", "capability", "tenant_endpoint", "tag", "circuit_breaker", "priority"}, pipeline.Invoker.Routers)
+	assert.Contains(t, pipeline.OutboundFilters, "token_settlement")
+	assert.Equal(t, []string{"token_settlement"}, pipeline.CriticalOutboundFilters)
+
+	require.Len(t, providers, 1)
+	assert.Equal(t, []core.RequestType{core.RequestTypeGeminiGenerateContent, core.RequestTypeGeminiInteractions}, providers[0].RequestTypes)
+
+	v := versionReportConfig(t)
+	engine, _, cleanup, err := NewGatewayEngine(v, &log.Logger{Logger: zap.NewNop()}, nil, nil, nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+	defer cleanup()
+
+	resolvedRouters := engine.ResolveRouters(pipeline.Invoker.Routers)
+	require.Len(t, resolvedRouters, 6)
+	assert.Equal(t, "pinned_endpoint", resolvedRouters[0].Name())
+}

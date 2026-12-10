@@ -104,3 +104,51 @@ func Gemini(data string) Observation {
 	u := payload.Usage
 	return Observation{input: u.Input, output: u.Output, cached: u.Cached}
 }
+
+// GeminiInteractions decodes non-stream Interaction objects and SSE interaction events.
+// Tool-use tokens fold into input, and thought tokens fold into output.
+func GeminiInteractions(data string) Observation {
+	type interactionsUsage struct {
+		Input   *int `json:"total_input_tokens"`
+		Output  *int `json:"total_output_tokens"`
+		Cached  *int `json:"total_cached_tokens"`
+		ToolUse *int `json:"total_tool_use_tokens"`
+		Thought *int `json:"total_thought_tokens"`
+	}
+	var payload struct {
+		Usage       *interactionsUsage `json:"usage"`
+		Interaction *struct {
+			Usage *interactionsUsage `json:"usage"`
+		} `json:"interaction"`
+	}
+	if json.Unmarshal([]byte(data), &payload) != nil {
+		return Observation{}
+	}
+	u := payload.Usage
+	if u == nil && payload.Interaction != nil {
+		u = payload.Interaction.Usage
+	}
+	if u == nil {
+		return Observation{}
+	}
+	return Observation{
+		input:  sumPositivePtrs(u.Input, u.ToolUse),
+		output: sumPositivePtrs(u.Output, u.Thought),
+		cached: u.Cached,
+	}
+}
+
+func sumPositivePtrs(values ...*int) *int {
+	hasValue := false
+	total := 0
+	for _, v := range values {
+		if v != nil {
+			hasValue = true
+			total += max(0, *v)
+		}
+	}
+	if !hasValue {
+		return nil
+	}
+	return &total
+}

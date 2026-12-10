@@ -201,3 +201,46 @@ func TestStandaloneLimitSettlementKeepsChildSideEffectsIsolated(t *testing.T) {
 		}
 	}
 }
+
+func TestBackfillStreamUsage_SkipsBackgroundInteraction(t *testing.T) {
+	g := &core.GatewayContext{
+		RequestType:           core.RequestTypeGeminiInteractions,
+		InteractionOp:         core.InteractionOpCreate,
+		InteractionBackground: true,
+		IsStream:              true,
+		OutputTokens:          0,
+		TransmittedChars:      120,
+		RawBody:               []byte(`{"model":"gemini-2.5-flash","input":"hello world","background":true,"stream":true}`),
+		Policy: &policy.Policy{
+			Billing: &policy.BillingPolicy{
+				InputPrice:  2.0,
+				OutputPrice: 4.0,
+			},
+			LimitPolicies: []*policy.LimitPolicy{
+				{
+					Name:      "token-limit",
+					Type:      "token",
+					Estimator: &policy.EstimatorConfig{Type: "length_ratio", Ratio: 0.5},
+				},
+			},
+		},
+	}
+
+	settled := finalizeUsage(g)
+
+	if g.OutputTokens != 0 || settled.tokens.OutputTokens != 0 {
+		t.Fatalf("expected OutputTokens == 0 for background interaction, got gctx=%d settled=%d", g.OutputTokens, settled.tokens.OutputTokens)
+	}
+	if g.InputTokens != 0 || settled.tokens.InputTokens != 0 {
+		t.Fatalf("expected InputTokens == 0 for background interaction, got gctx=%d settled=%d", g.InputTokens, settled.tokens.InputTokens)
+	}
+	if g.Cost != 0 || settled.costYuan != 0 {
+		t.Fatalf("expected Cost == 0 for background interaction, got gctx=%v settled=%v", g.Cost, settled.costYuan)
+	}
+	if g.Tags["completion_token_estimated"] != "" {
+		t.Fatalf("expected no completion_token_estimated tag, got %q", g.Tags["completion_token_estimated"])
+	}
+	if g.Tags["input_token_estimated"] != "" {
+		t.Fatalf("expected no input_token_estimated tag, got %q", g.Tags["input_token_estimated"])
+	}
+}

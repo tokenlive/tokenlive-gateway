@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -287,7 +288,7 @@ func TestTTFT_Basic(t *testing.T) {
 	avgTTFT, _ := s.GetAvgTTFT(ctx, epID, time.Hour)
 	avgTotal, _ := s.GetAvgLatency(ctx, epID, time.Hour)
 	assert.Equal(t, 200*time.Millisecond, avgTTFT) // TTFT 未变
-	assert.Equal(t, 1*time.Second, avgTotal) // total 独立
+	assert.Equal(t, 1*time.Second, avgTotal)       // total 独立
 }
 
 func TestTTFT_Empty(t *testing.T) {
@@ -297,4 +298,187 @@ func TestTTFT_Empty(t *testing.T) {
 	avg, err := s.GetAvgTTFT(ctx, "ep:nonexistent", time.Hour)
 	require.NoError(t, err)
 	assert.Equal(t, time.Duration(0), avg)
+}
+
+// ==================== Gemini Interactions 绑定 ====================
+
+func TestMemory_InteractionBindingLifecycleAndConcurrentClaim(t *testing.T) {
+	s := NewMemoryStateStore()
+	defer s.Close()
+	ctx := context.Background()
+
+	createdAt := time.Date(2026, 12, 10, 8, 30, 0, 123456789, time.UTC)
+	b := &core.InteractionBinding{
+		InteractionID:   "int_1",
+		EndpointID:      "ep_1",
+		ProviderCode:    "gemini",
+		UpstreamKeyHash: "khash_upstream_sha256",
+		Model:           "gemini-2.5-flash",
+		Tenant:          "t1",
+		UserID:          "u1",
+		APIKeyHash:      "khash_client_sha256",
+		Background:      true,
+		UsageSettled:    false,
+		CreatedAt:       createdAt,
+	}
+	require.NoError(t, s.SaveInteractionBinding(ctx, b, time.Minute))
+
+	// 修改入参不应影响存储内容
+	b.EndpointID = "ep_mutated_after_save"
+	b.UsageSettled = true
+
+	got, err := s.GetInteractionBinding(ctx, "int_1")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "int_1", got.InteractionID)
+	assert.Equal(t, "ep_1", got.EndpointID)
+	assert.Equal(t, "gemini", got.ProviderCode)
+	assert.Equal(t, "khash_upstream_sha256", got.UpstreamKeyHash)
+	assert.Equal(t, "gemini-2.5-flash", got.Model)
+	assert.Equal(t, "t1", got.Tenant)
+	assert.Equal(t, "u1", got.UserID)
+	assert.Equal(t, "khash_client_sha256", got.APIKeyHash)
+	assert.True(t, got.Background)
+	assert.False(t, got.UsageSettled)
+	assert.True(t, createdAt.Equal(got.CreatedAt))
+
+	// 返回值必须为防御性拷贝，修改返回结构体不影响存储状态
+	got.EndpointID = "ep_mutated_from_get"
+	got.UsageSettled = true
+	gotAgain, err := s.GetInteractionBinding(ctx, "int_1")
+	require.NoError(t, err)
+	require.NotNil(t, gotAgain)
+	assert.Equal(t, "ep_1", gotAgain.EndpointID)
+	assert.False(t, gotAgain.UsageSettled)
+
+	// 并发 16 协程抢占，必须且仅 1 个返回 true
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			claimed, cerr := s.ClaimInteractionUsageSettlement(ctx, "int_1", time.Minute)
+			require.NoError(t, cerr)
+			if claimed {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	require.Equal(t, int32(1), wins.Load())
+
+	afterClaim, err := s.GetInteractionBinding(ctx, "int_1")
+	require.NoError(t, err)
+	require.NotNil(t, afterClaim)
+	assert.True(t, afterClaim.UsageSettled)
+
+	// 不存在的 ID：Claim 返回 false, nil；Get 返回 nil, nil
+	missingClaim, err := s.ClaimInteractionUsageSettlement(ctx, "int_missing", time.Minute)
+	require.NoError(t, err)
+	assert.False(t, missingClaim)
+	missingGet, err := s.GetInteractionBinding(ctx, "int_missing")
+	require.NoError(t, err)
+	assert.Nil(t, missingGet)
+
+	// 删除后 Get 返回 nil, nil
+	require.NoError(t, s.DeleteInteractionBinding(ctx, "int_1"))
+	deletedGet, err := s.GetInteractionBinding(ctx, "int_1")
+	require.NoError(t, err)
+	assert.Nil(t, deletedGet)
+}
+
+func TestMemory_InteractionBindingTTLExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	s := NewMemoryStateStore()
+	s.nowFunc = func() time.Time { return now }
+	defer s.Close()
+	ctx := context.Background()
+
+	require.NoError(t, s.SaveInteractionBinding(ctx, &core.InteractionBinding{
+		InteractionID: "int_ttl",
+		EndpointID:    "ep_1",
+		ProviderCode:  "gemini",
+		Model:         "gemini-2.5-flash",
+	}, time.Minute))
+
+	got, err := s.GetInteractionBinding(ctx, "int_ttl")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.True(t, now.Equal(got.CreatedAt))
+
+	// 推进时间越过 TTL
+	now = now.Add(time.Minute + time.Second)
+
+	gotExpired, err := s.GetInteractionBinding(ctx, "int_ttl")
+	require.NoError(t, err)
+	assert.Nil(t, gotExpired)
+
+	claimedExpired, err := s.ClaimInteractionUsageSettlement(ctx, "int_ttl", time.Minute)
+	require.NoError(t, err)
+	assert.False(t, claimedExpired)
+
+	s.mu.RLock()
+	_, exists := s.interactions["int_ttl"]
+	s.mu.RUnlock()
+	assert.False(t, exists, "expired interaction binding should be evicted")
+
+	// 默认 TTL（<=0）应为 7 天，Claim 时不应延长已有 TTL
+	require.NoError(t, s.SaveInteractionBinding(ctx, &core.InteractionBinding{
+		InteractionID: "int_default_ttl",
+		EndpointID:    "ep_1",
+	}, 0))
+	s.mu.RLock()
+	defaultEntry := s.interactions["int_default_ttl"]
+	s.mu.RUnlock()
+	assert.Equal(t, now.Add(7*24*time.Hour), defaultEntry.expiresAt)
+
+	claimed, err := s.ClaimInteractionUsageSettlement(ctx, "int_default_ttl", 30*24*time.Hour)
+	require.NoError(t, err)
+	assert.True(t, claimed)
+	s.mu.RLock()
+	afterClaimEntry := s.interactions["int_default_ttl"]
+	s.mu.RUnlock()
+	assert.Equal(t, now.Add(7*24*time.Hour), afterClaimEntry.expiresAt)
+
+	// 写入新条目时顺带清理过期条目
+	require.NoError(t, s.SaveInteractionBinding(ctx, &core.InteractionBinding{
+		InteractionID: "int_short",
+		EndpointID:    "ep_1",
+	}, 10*time.Second))
+	now = now.Add(11 * time.Second)
+	require.NoError(t, s.SaveInteractionBinding(ctx, &core.InteractionBinding{
+		InteractionID: "int_fresh",
+		EndpointID:    "ep_1",
+	}, time.Minute))
+	s.mu.RLock()
+	_, shortExists := s.interactions["int_short"]
+	s.mu.RUnlock()
+	assert.False(t, shortExists, "expired interaction should be purged on subsequent write")
+}
+
+func TestMemory_InteractionBindingEdgeCases(t *testing.T) {
+	ctx := context.Background()
+
+	// 零值 &MemoryStateStore{}（未通过 NewMemoryStateStore 构造）应安全可用
+	s := &MemoryStateStore{}
+	require.Error(t, s.SaveInteractionBinding(ctx, nil, time.Minute))
+	require.Error(t, s.SaveInteractionBinding(ctx, &core.InteractionBinding{}, time.Minute))
+
+	claimed, err := s.ClaimInteractionUsageSettlement(ctx, "", time.Minute)
+	require.Error(t, err)
+	assert.False(t, claimed)
+
+	gotEmpty, err := s.GetInteractionBinding(ctx, "")
+	require.NoError(t, err)
+	assert.Nil(t, gotEmpty)
+	require.NoError(t, s.DeleteInteractionBinding(ctx, ""))
+
+	require.NoError(t, s.SaveInteractionBinding(ctx, &core.InteractionBinding{
+		InteractionID: "int_zero_val",
+		EndpointID:    "ep_1",
+	}, time.Minute))
+	claimed, err = s.ClaimInteractionUsageSettlement(ctx, "int_zero_val", time.Minute)
+	require.NoError(t, err)
+	assert.True(t, claimed)
 }

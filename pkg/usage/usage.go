@@ -36,6 +36,11 @@ type Observation struct {
 	uncachedInput                   bool
 }
 
+// IsZero reports whether the observation carries no provider-reported usage fields.
+func (o Observation) IsZero() bool {
+	return o.input == nil && o.output == nil && o.cached == nil && o.creation == nil
+}
+
 // Decoder reads a JSON response or SSE data payload. Invalid JSON and payloads
 // without usage return an empty observation and leave accumulated usage intact.
 type Decoder func(string) Observation

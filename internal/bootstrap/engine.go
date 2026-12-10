@@ -283,6 +283,9 @@ func NewGatewayEngine(
 
 	// Inject policyService as core.PolicyProvider.
 	engine := core.NewEngine(engineConfig, gwDiscovery, stateStore, policyService, logger.Logger)
+	if ttl := v.GetDuration("llm.interactions.binding_ttl"); ttl > 0 {
+		engine.SetInteractionBindingTTL(ttl)
+	}
 
 	lifetime.engine = engine
 	lifetime.tasks = newGatewayRuntime(engine.Context())
@@ -558,6 +561,8 @@ func BuildFromRelationalConfig(
 					caps = append(caps, core.RequestTypeImageGeneration, core.RequestTypeResponses)
 				case "anthropic":
 					caps = []core.RequestType{core.RequestTypeMessages}
+				case "gemini":
+					caps = []core.RequestType{core.RequestTypeGeminiGenerateContent, core.RequestTypeGeminiInteractions}
 				}
 				providerConfigMap[re.ProviderName] = &core.ProviderConfig{
 					Name:         re.ProviderName,

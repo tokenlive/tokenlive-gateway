@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -260,6 +261,34 @@ func (m *mockExceededStateStore) RateLimitAdjust(ctx context.Context, key string
 	return m.StateStore.RateLimitAdjust(ctx, key, tokens, rate, capacity, window, now)
 }
 
+func (m *mockExceededStateStore) SaveInteractionBinding(ctx context.Context, binding *core.InteractionBinding, ttl time.Duration) error {
+	if m.StateStore != nil {
+		return m.StateStore.SaveInteractionBinding(ctx, binding, ttl)
+	}
+	return nil
+}
+
+func (m *mockExceededStateStore) GetInteractionBinding(ctx context.Context, interactionID string) (*core.InteractionBinding, error) {
+	if m.StateStore != nil {
+		return m.StateStore.GetInteractionBinding(ctx, interactionID)
+	}
+	return nil, nil
+}
+
+func (m *mockExceededStateStore) DeleteInteractionBinding(ctx context.Context, interactionID string) error {
+	if m.StateStore != nil {
+		return m.StateStore.DeleteInteractionBinding(ctx, interactionID)
+	}
+	return nil
+}
+
+func (m *mockExceededStateStore) ClaimInteractionUsageSettlement(ctx context.Context, interactionID string, ttl time.Duration) (bool, error) {
+	if m.StateStore != nil {
+		return m.StateStore.ClaimInteractionUsageSettlement(ctx, interactionID, ttl)
+	}
+	return false, nil
+}
+
 func TestRateLimitFilter_Exceeded(t *testing.T) {
 	ss := &mockExceededStateStore{}
 	f := NewRateLimitFilter(ss)
@@ -321,4 +350,76 @@ func TestInboundFilterInterface(t *testing.T) {
 	var _ core.InboundFilter = (*AuthFilter)(nil)
 	var _ core.InboundFilter = (*RateLimitFilter)(nil)
 	var _ core.InboundFilter = (*ValidateFilter)(nil)
+}
+
+type countingCreditsChecker struct {
+	err   error
+	calls int
+}
+
+func (c *countingCreditsChecker) CheckCredits(ctx context.Context, apiKey string) error {
+	c.calls++
+	return c.err
+}
+
+func TestCreditsCheckFilter_SkipsInteractionsControlOps(t *testing.T) {
+	billingPolicy := &policy.Policy{
+		Billing: &policy.BillingPolicy{
+			InputPrice:  1.0,
+			OutputPrice: 2.0,
+		},
+	}
+
+	t.Run("create with zero credits is blocked with 429", func(t *testing.T) {
+		checker := &countingCreditsChecker{err: errors.New("insufficient credits")}
+		f := NewCreditsCheckFilter(checker)
+		gctx := &core.GatewayContext{
+			Ctx:           context.Background(),
+			RequestType:   core.RequestTypeGeminiInteractions,
+			InteractionOp: core.InteractionOpCreate,
+			UserID:        "u1",
+			APIKey:        "key-1",
+			Policy:        billingPolicy,
+		}
+
+		err := f.OnRequest(gctx)
+		if err == nil {
+			t.Fatal("expected 429 error on create with zero credits")
+		}
+		if getHTTPErrorCode(err) != http.StatusTooManyRequests {
+			t.Fatalf("expected status 429, got %d (%v)", getHTTPErrorCode(err), err)
+		}
+		if checker.calls != 1 {
+			t.Fatalf("expected CheckCredits called once, got %d", checker.calls)
+		}
+	})
+
+	for _, op := range []core.InteractionOp{
+		core.InteractionOpGet,
+		core.InteractionOpCancel,
+		core.InteractionOpDelete,
+	} {
+		t.Run("skips credits check for "+string(op), func(t *testing.T) {
+			checker := &countingCreditsChecker{err: errors.New("insufficient credits")}
+			f := NewCreditsCheckFilter(checker)
+
+			for _, pol := range []*policy.Policy{billingPolicy, nil} {
+				gctx := &core.GatewayContext{
+					Ctx:           context.Background(),
+					RequestType:   core.RequestTypeGeminiInteractions,
+					InteractionOp: op,
+					InteractionID: "int_1",
+					UserID:        "u1",
+					APIKey:        "key-1",
+					Policy:        pol,
+				}
+				if err := f.OnRequest(gctx); err != nil {
+					t.Fatalf("expected nil error for %s, got: %v", op, err)
+				}
+			}
+			if checker.calls != 0 {
+				t.Fatalf("expected CheckCredits not to be called for %s, got %d calls", op, checker.calls)
+			}
+		})
+	}
 }

@@ -86,6 +86,21 @@ func CanFallbackModel(g *GatewayContext, err error) bool {
 	return errors.Is(err, ErrNoAvailableEndpoint)
 }
 
+// InteractionBinding records the pinned upstream and settlement state for a Gemini interaction.
+type InteractionBinding struct {
+	InteractionID   string    `json:"interaction_id"`
+	EndpointID      string    `json:"endpoint_id"`
+	ProviderCode    string    `json:"provider_code"`
+	UpstreamKeyHash string    `json:"upstream_key_hash"`
+	Model           string    `json:"model"`
+	Tenant          string    `json:"tenant"`
+	UserID          string    `json:"user_id"`
+	APIKeyHash      string    `json:"api_key_hash"`
+	Background      bool      `json:"background"`
+	UsageSettled    bool      `json:"usage_settled"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
 // StateStore is local state storage (avoids gateway→store cycles).
 type StateStore interface {
 	// Rate limit: speculative debit + precise settlement
@@ -109,6 +124,12 @@ type StateStore interface {
 	// EMA (exponential moving average)
 	UpdateEMA(ctx context.Context, key string, actual int64, alpha float64) (float64, error)
 	GetEMA(ctx context.Context, key string) (float64, error)
+
+	// Gemini Interactions binding & atomic settlement claim
+	SaveInteractionBinding(ctx context.Context, binding *InteractionBinding, ttl time.Duration) error
+	GetInteractionBinding(ctx context.Context, interactionID string) (*InteractionBinding, error)
+	DeleteInteractionBinding(ctx context.Context, interactionID string) error
+	ClaimInteractionUsageSettlement(ctx context.Context, interactionID string, ttl time.Duration) (claimed bool, err error)
 
 	// Lifecycle
 	Close() error

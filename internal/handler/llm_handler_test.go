@@ -152,6 +152,7 @@ type stubModelOwner struct {
 	owners      map[string]string
 	capacities  map[string]modelCap
 	knownModels map[string]bool
+	endpoints   map[string][]config.ResolvedEndpoint
 }
 
 func (s stubModelOwner) OwnerOf(ctx context.Context, model string) string {
@@ -174,8 +175,11 @@ func (s stubModelOwner) AllKnownModels() map[string]bool {
 	return s.knownModels
 }
 
-func (s stubModelOwner) GetEndpoints(context.Context, string) []config.ResolvedEndpoint {
-	return nil
+func (s stubModelOwner) GetEndpoints(_ context.Context, model string) []config.ResolvedEndpoint {
+	if s.endpoints == nil {
+		return nil
+	}
+	return s.endpoints[model]
 }
 
 type stubAliasQuerier struct {
@@ -417,4 +421,90 @@ func TestListModels_ReturnsCapacityAndAliasInheritance(t *testing.T) {
 	assert.Equal(t, "anthropic", aliasModel["owned_by"])
 	assert.EqualValues(t, 200000, aliasModel["context_length"])
 	assert.EqualValues(t, 8192, aliasModel["max_output_tokens"])
+}
+
+func TestLLMHandler_GeminiInteractions_DelegatesToEngine(t *testing.T) {
+	llmHandler, r := setupTestLLMHandler(t)
+	r.POST("/v1beta/interactions", llmHandler.GeminiInteractions)
+
+	body := `{"model":"gemini-2.5-flash","input":"hello"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	r.ServeHTTP(w, req)
+
+	assert.NotEqual(t, http.StatusNotFound, w.Code, "route should be registered")
+}
+
+func TestListGeminiModels_IncludesGeminiInteractionsOnly(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	lister := stubModelLister{
+		models: []string{"gemini-interactions-only", "gemini-legacy", "gemini-both", "gpt-4"},
+	}
+	owner := stubModelOwner{
+		endpoints: map[string][]config.ResolvedEndpoint{
+			"gemini-interactions-only": {{
+				ProviderProtocol: string(core.ProtocolGemini),
+				RequestTypes:     []string{string(core.RequestTypeGeminiInteractions)},
+				ContextLength:    1000000,
+				MaxOutputTokens:  8192,
+			}},
+			"gemini-legacy": {{
+				ProviderProtocol: string(core.ProtocolGemini),
+				RequestTypes:     []string{string(core.RequestTypeGeminiGenerateContent)},
+				ContextLength:    1000000,
+				MaxOutputTokens:  8192,
+			}},
+			"gemini-both": {{
+				ProviderProtocol: string(core.ProtocolGemini),
+				RequestTypes:     []string{string(core.RequestTypeGeminiGenerateContent), string(core.RequestTypeGeminiInteractions)},
+				ContextLength:    1000000,
+				MaxOutputTokens:  8192,
+			}},
+			"gpt-4": {{
+				ProviderProtocol: string(core.ProtocolOpenAI),
+				RequestTypes:     []string{string(core.RequestTypeChatCompletion)},
+			}},
+		},
+	}
+	h := handler.NewLLMHandlerWithDeps(lister, owner, stubAliasQuerier{})
+
+	r := gin.New()
+	r.GET("/v1beta/models", func(c *gin.Context) {
+		c.Set("tenant", "t1")
+		c.Set("user_id", "u1")
+		h.ListModels(c)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/v1beta/models", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp struct {
+		Models []struct {
+			Name                       string   `json:"name"`
+			BaseModelID                string   `json:"baseModelId"`
+			SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+		} `json:"models"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+
+	byID := make(map[string][]string, len(resp.Models))
+	for _, m := range resp.Models {
+		byID[m.BaseModelID] = m.SupportedGenerationMethods
+	}
+
+	require.Contains(t, byID, "gemini-interactions-only")
+	assert.Equal(t, []string{"interactions"}, byID["gemini-interactions-only"])
+
+	require.Contains(t, byID, "gemini-legacy")
+	assert.Contains(t, byID["gemini-legacy"], "generateContent")
+	assert.Contains(t, byID["gemini-legacy"], "interactions")
+
+	require.Contains(t, byID, "gemini-both")
+	assert.Equal(t, []string{"generateContent", "interactions"}, byID["gemini-both"])
+
+	assert.NotContains(t, byID, "gpt-4")
 }

@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -456,4 +458,179 @@ func TestRedis_EMA_Concurrent(t *testing.T) {
 	finalVal, err := s.GetEMA(ctx, key)
 	require.NoError(t, err)
 	assert.Greater(t, finalVal, float64(0))
+}
+
+// ==================== Gemini Interactions 绑定 ====================
+
+func TestRedis_InteractionBindingLifecycleAndConcurrentClaim(t *testing.T) {
+	s, mr := newTestRedisStore(t)
+	defer s.Close()
+	ctx := context.Background()
+
+	rawUpstreamSecret := "AIzaSy-secret-upstream-key"
+	rawClientSecret := "sk-secret-client-key"
+	createdAt := time.Date(2026, 12, 10, 8, 30, 0, 123456789, time.UTC)
+
+	b := &core.InteractionBinding{
+		InteractionID:   "int_1",
+		EndpointID:      "ep_1",
+		ProviderCode:    "gemini",
+		UpstreamKeyHash: "khash_upstream_sha256",
+		Model:           "gemini-2.5-flash",
+		Tenant:          "t1",
+		UserID:          "u1",
+		APIKeyHash:      "khash_client_sha256",
+		Background:      true,
+		UsageSettled:    false,
+		CreatedAt:       createdAt,
+	}
+	require.NoError(t, s.SaveInteractionBinding(ctx, b, time.Minute))
+
+	// 验证 Redis key 格式与不存储明文密钥
+	redisKey := s.key("interaction", "int_1")
+	assert.Equal(t, "aigw:interaction:int_1", redisKey)
+	assert.True(t, mr.Exists(redisKey))
+	rawHash, err := s.client.HGetAll(ctx, redisKey).Result()
+	require.NoError(t, err)
+	for field, val := range rawHash {
+		assert.NotContains(t, val, rawUpstreamSecret, "field %s must not contain raw upstream secret", field)
+		assert.NotContains(t, val, rawClientSecret, "field %s must not contain raw client secret", field)
+	}
+
+	got, err := s.GetInteractionBinding(ctx, "int_1")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "int_1", got.InteractionID)
+	assert.Equal(t, "ep_1", got.EndpointID)
+	assert.Equal(t, "gemini", got.ProviderCode)
+	assert.Equal(t, "khash_upstream_sha256", got.UpstreamKeyHash)
+	assert.Equal(t, "gemini-2.5-flash", got.Model)
+	assert.Equal(t, "t1", got.Tenant)
+	assert.Equal(t, "u1", got.UserID)
+	assert.Equal(t, "khash_client_sha256", got.APIKeyHash)
+	assert.True(t, got.Background)
+	assert.False(t, got.UsageSettled)
+	assert.True(t, createdAt.Equal(got.CreatedAt))
+
+	// 并发 16 协程抢占，必须且仅 1 个返回 true
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			claimed, cerr := s.ClaimInteractionUsageSettlement(ctx, "int_1", time.Minute)
+			require.NoError(t, cerr)
+			if claimed {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	require.Equal(t, int32(1), wins.Load())
+
+	afterClaim, err := s.GetInteractionBinding(ctx, "int_1")
+	require.NoError(t, err)
+	require.NotNil(t, afterClaim)
+	assert.True(t, afterClaim.UsageSettled)
+
+	// 不存在的 ID：Claim 返回 false, nil；Get 返回 nil, nil
+	missingClaim, err := s.ClaimInteractionUsageSettlement(ctx, "int_missing", time.Minute)
+	require.NoError(t, err)
+	assert.False(t, missingClaim)
+	missingGet, err := s.GetInteractionBinding(ctx, "int_missing")
+	require.NoError(t, err)
+	assert.Nil(t, missingGet)
+
+	// 删除后 Get 返回 nil, nil 且 Redis key 被移除
+	require.NoError(t, s.DeleteInteractionBinding(ctx, "int_1"))
+	assert.False(t, mr.Exists(redisKey))
+	deletedGet, err := s.GetInteractionBinding(ctx, "int_1")
+	require.NoError(t, err)
+	assert.Nil(t, deletedGet)
+}
+
+func TestRedis_InteractionBindingTTLExpiry(t *testing.T) {
+	s, mr := newTestRedisStore(t)
+	defer s.Close()
+	ctx := context.Background()
+
+	baseTime := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	s.nowFunc = func() time.Time { return baseTime }
+
+	require.NoError(t, s.SaveInteractionBinding(ctx, &core.InteractionBinding{
+		InteractionID: "int_ttl",
+		EndpointID:    "ep_1",
+		ProviderCode:  "gemini",
+		Model:         "gemini-2.5-flash",
+	}, time.Minute))
+
+	redisKey := s.key("interaction", "int_ttl")
+	ttl := mr.TTL(redisKey)
+	assert.Greater(t, ttl, time.Duration(0))
+	assert.LessOrEqual(t, ttl, time.Minute)
+
+	got, err := s.GetInteractionBinding(ctx, "int_ttl")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.True(t, baseTime.Equal(got.CreatedAt))
+
+	// 快进 miniredis 时间使其过期
+	mr.FastForward(time.Minute + time.Second)
+
+	gotExpired, err := s.GetInteractionBinding(ctx, "int_ttl")
+	require.NoError(t, err)
+	assert.Nil(t, gotExpired)
+
+	claimedExpired, err := s.ClaimInteractionUsageSettlement(ctx, "int_ttl", time.Minute)
+	require.NoError(t, err)
+	assert.False(t, claimedExpired)
+	assert.False(t, mr.Exists(redisKey), "expired key must not be recreated on claim")
+
+	// 默认 TTL（<=0）应使用 7 天
+	require.NoError(t, s.SaveInteractionBinding(ctx, &core.InteractionBinding{
+		InteractionID: "int_default_ttl",
+		EndpointID:    "ep_1",
+	}, 0))
+	defaultKey := s.key("interaction", "int_default_ttl")
+	defaultTTL := mr.TTL(defaultKey)
+	assert.Greater(t, defaultTTL, 6*24*time.Hour)
+	assert.LessOrEqual(t, defaultTTL, 7*24*time.Hour)
+
+	// 已有剩余 TTL 时，Claim 不应被兜底 TTL 覆盖延长
+	mr.FastForward(24 * time.Hour)
+	ttlBeforeClaim := mr.TTL(defaultKey)
+	claimed, err := s.ClaimInteractionUsageSettlement(ctx, "int_default_ttl", 30*24*time.Hour)
+	require.NoError(t, err)
+	assert.True(t, claimed)
+	ttlAfterClaim := mr.TTL(defaultKey)
+	assert.InDelta(t, ttlBeforeClaim.Seconds(), ttlAfterClaim.Seconds(), 2.0)
+
+	// 无 TTL 的 Hash（PTTL == -1）在 Claim 时应补上兜底 TTL
+	noTTLKey := s.key("interaction", "int_no_ttl")
+	require.NoError(t, s.client.HSet(ctx, noTTLKey, "interaction_id", "int_no_ttl", "usage_settled", "0").Err())
+	claimed, err = s.ClaimInteractionUsageSettlement(ctx, "int_no_ttl", 5*time.Minute)
+	require.NoError(t, err)
+	assert.True(t, claimed)
+	fallbackTTL := mr.TTL(noTTLKey)
+	assert.Greater(t, fallbackTTL, 4*time.Minute)
+	assert.LessOrEqual(t, fallbackTTL, 5*time.Minute)
+}
+
+func TestRedis_InteractionBindingValidation(t *testing.T) {
+	s, _ := newTestRedisStore(t)
+	defer s.Close()
+	ctx := context.Background()
+
+	require.Error(t, s.SaveInteractionBinding(ctx, nil, time.Minute))
+	require.Error(t, s.SaveInteractionBinding(ctx, &core.InteractionBinding{}, time.Minute))
+
+	claimed, err := s.ClaimInteractionUsageSettlement(ctx, "", time.Minute)
+	require.Error(t, err)
+	assert.False(t, claimed)
+
+	gotEmpty, err := s.GetInteractionBinding(ctx, "")
+	require.NoError(t, err)
+	assert.Nil(t, gotEmpty)
+	require.NoError(t, s.DeleteInteractionBinding(ctx, ""))
 }

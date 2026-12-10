@@ -4,8 +4,9 @@ import "strings"
 
 // SSEEvent represents a single parsed SSE event
 type SSEEvent struct {
-	Data string
-	Done bool
+	Event string
+	Data  string
+	Done  bool
 }
 
 // SSEParser incrementally parses SSE frames from a byte stream.
@@ -64,6 +65,7 @@ func (p *SSEParser) Feed(data []byte) []SSEEvent {
 
 // parseBlock parses a single SSE block (everything before \n\n).
 func (p *SSEParser) parseBlock(block string) (SSEEvent, bool) {
+	var eventName string
 	var dataLines []string
 
 	for _, line := range strings.Split(block, "\n") {
@@ -72,13 +74,15 @@ func (p *SSEParser) parseBlock(block string) (SSEEvent, bool) {
 			continue
 		}
 
-		if strings.HasPrefix(line, "data:") {
+		if strings.HasPrefix(line, "event:") {
+			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		} else if strings.HasPrefix(line, "data:") {
 			cleanLine := strings.TrimPrefix(line, "data:")
 			// Standard SSE specification: strip a single leading space if present
 			cleanLine = strings.TrimPrefix(cleanLine, " ")
 			dataLines = append(dataLines, cleanLine)
 		}
-		// Ignore event:, id:, retry: fields
+		// Ignore id:, retry:, comment fields
 	}
 
 	if len(dataLines) == 0 {
@@ -86,7 +90,7 @@ func (p *SSEParser) parseBlock(block string) (SSEEvent, bool) {
 	}
 
 	data := strings.Join(dataLines, "\n")
-	ev := SSEEvent{Data: data}
+	ev := SSEEvent{Event: eventName, Data: data}
 
 	// Check for [DONE] sentinel
 	if strings.TrimSpace(data) == "[DONE]" {

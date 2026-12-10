@@ -29,10 +29,12 @@ const (
 	Handoff
 )
 
-// Request is caller-controlled params for one upstream HTTP POST.
-// Auth, Content-Type, body by caller; timeout and common headers by Call.
+// Request is caller-controlled params for one upstream HTTP call.
+// Method defaults to http.MethodPost when empty. Auth, Content-Type, body by caller;
+// timeout and common headers by Call.
 type Request struct {
 	Client *http.Client
+	Method string
 	URL    string
 	Body   []byte
 	Header http.Header
@@ -88,7 +90,16 @@ func Call(gctx *core.GatewayContext, req Request) (*http.Response, error) {
 		timer.Stop()
 	})
 
-	httpReq, err := http.NewRequestWithContext(singleCtx, http.MethodPost, req.URL, bytes.NewReader(req.Body))
+	method := req.Method
+	if method == "" {
+		method = http.MethodPost
+	}
+	var bodyReader io.Reader
+	if len(req.Body) > 0 || (method != http.MethodGet && method != http.MethodDelete) {
+		bodyReader = bytes.NewReader(req.Body)
+	}
+
+	httpReq, err := http.NewRequestWithContext(singleCtx, method, req.URL, bodyReader)
 	if err != nil {
 		timer.Stop()
 		singleCancel(nil)

@@ -110,7 +110,9 @@ func extractAPIKey(c *gin.Context) string {
 
 	// Gemini 原生客户端使用 x-goog-api-key 或 key 查询参数。
 	switch c.FullPath() {
-	case "/v1/models", "/v1/models/*modelMethod", "/v1beta/models", "/v1beta/models/*modelMethod":
+	case "/v1/models", "/v1/models/*modelMethod", "/v1beta/models", "/v1beta/models/*modelMethod",
+		"/v1/interactions", "/v1/interactions/:id", "/v1/interactions/:id/cancel",
+		"/v1beta/interactions", "/v1beta/interactions/:id", "/v1beta/interactions/:id/cancel":
 		if apiKey := c.GetHeader("x-goog-api-key"); apiKey != "" {
 			return apiKey
 		}

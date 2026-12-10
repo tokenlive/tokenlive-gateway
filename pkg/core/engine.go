@@ -61,7 +61,10 @@ type Engine struct {
 	aliasService            AliasResolver
 	publisher               events.Publisher
 	smartRouter             SmartRouter
+	interactionBindingTTL   time.Duration
 }
+
+const defaultInteractionBindingTTL = 7 * 24 * time.Hour
 
 // NewEngine creates an Engine.
 func NewEngine(config *EngineConfig, discovery Discovery, stateStore StateStore, policyProvider policy.PolicyProvider, logger *zap.Logger) *Engine {
@@ -69,17 +72,18 @@ func NewEngine(config *EngineConfig, discovery Discovery, stateStore StateStore,
 	cb := NewCircuitBreakerManager()
 	cb.SetLogger(logger)
 	return &Engine{
-		config:          config,
-		discovery:       discovery,
-		stateStore:      stateStore,
-		cbManager:       cb,
-		policyProvider:  policyProvider,
-		logger:          logger,
-		filterRegistry:  make(map[string]interface{}),
-		routerFactories: make(map[string]RouterFactory),
-		lbFactories:     make(map[string]LoadBalancerFactory),
-		ctx:             ctx,
-		cancel:          cancel,
+		config:                config,
+		discovery:             discovery,
+		stateStore:            stateStore,
+		cbManager:             cb,
+		policyProvider:        policyProvider,
+		logger:                logger,
+		filterRegistry:        make(map[string]interface{}),
+		routerFactories:       make(map[string]RouterFactory),
+		lbFactories:           make(map[string]LoadBalancerFactory),
+		ctx:                   ctx,
+		cancel:                cancel,
+		interactionBindingTTL: defaultInteractionBindingTTL,
 	}
 }
 
@@ -146,6 +150,27 @@ func (e *Engine) SetPublisher(pub events.Publisher) {
 	e.publisher = pub
 }
 
+// SetInteractionBindingTTL configures the TTL for persisted Gemini interaction bindings.
+func (e *Engine) SetInteractionBindingTTL(ttl time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if ttl <= 0 {
+		e.interactionBindingTTL = defaultInteractionBindingTTL
+		return
+	}
+	e.interactionBindingTTL = ttl
+}
+
+func (e *Engine) effectiveInteractionBindingTTL() time.Duration {
+	e.mu.RLock()
+	ttl := e.interactionBindingTTL
+	e.mu.RUnlock()
+	if ttl <= 0 {
+		return defaultInteractionBindingTTL
+	}
+	return ttl
+}
+
 // Context returns the Engine lifecycle context for graceful goroutine shutdown.
 func (e *Engine) Context() context.Context {
 	return e.ctx
@@ -198,9 +223,20 @@ func (e *Engine) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		e.writeError(w, http.StatusBadRequest, err, gctx)
 		return
 	}
+	if gctx.APIKeyHash == "" && gctx.APIKey != "" {
+		gctx.APIKeyHash = HashUpstreamKey(gctx.APIKey)
+	}
+	gctx.InteractionBindingTTL = e.effectiveInteractionBindingTTL()
 
-	// 1.5 Alias resolution: resolve model alias to real model_code
-	if e.aliasService != nil && gctx.Model != "" {
+	// 1.5 Resolve stateful binding for Gemini Interactions control operations
+	if err := e.resolveControlInteractionBinding(gctx); err != nil {
+		e.rejectInbound(w, e.matchPipeline(gctx.RequestType), gctx, err)
+		return
+	}
+
+	// 1.6 Alias resolution: resolve model alias to real model_code
+	if e.aliasService != nil && gctx.Model != "" &&
+		!(gctx.RequestType == RequestTypeGeminiInteractions && gctx.InteractionOp != InteractionOpCreate) {
 		resolved, err := e.aliasService.Resolve(gctx.Ctx, gctx.Model)
 		if err != nil {
 			e.writeError(w, http.StatusBadGateway, fmt.Errorf("alias resolution error: %w", err), gctx)
@@ -208,6 +244,10 @@ func (e *Engine) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		gctx.Model = resolved
 	}
+	logicalModel := gctx.Model
+
+	// 1.7 Smart routing preparation must run before pipeline lookup so unsupported
+	// smart request shapes return 400 instead of 500 no pipeline matched.
 	if e.smartRouter != nil {
 		if err := e.smartRouter.Prepare(gctx); err != nil {
 			e.writeError(w, e.getErrorCode(err), err, gctx)
@@ -219,6 +259,12 @@ func (e *Engine) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	pipe := e.matchPipeline(gctx.RequestType)
 	if pipe == nil {
 		e.writeError(w, http.StatusInternalServerError, fmt.Errorf("no pipeline matched for request type: %s", gctx.RequestType), gctx)
+		return
+	}
+
+	// 2.1 Prepare stateful binding & previous_interaction_id pinning for Gemini Interactions create
+	if err := e.prepareCreateInteractionBinding(gctx, logicalModel); err != nil {
+		e.rejectInbound(w, pipe, gctx, err)
 		return
 	}
 
@@ -235,21 +281,7 @@ func (e *Engine) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	// 3. Execute InboundFilters
 	for _, f := range pipe.InboundFilters {
 		if err := f.OnRequest(gctx); err != nil {
-			gctx.Err = err
-			if gctx.TrackLimitReservations {
-				if settlement, ok := e.filterRegistry["token_settlement"].(interface{ SettleLimits(*GatewayContext) error }); ok {
-					if settleErr := settlement.SettleLimits(gctx); settleErr != nil {
-						e.logger.Error("smart inbound quota settlement failed", zap.Error(settleErr))
-					}
-				}
-			}
-			// On Inbound rejection, execute OutboundFilters that declare InboundSafe
-			for _, outf := range pipe.OutboundFilters {
-				if _, ok := outf.(InboundSafeFilter); ok {
-					_ = outf.OnResponse(gctx)
-				}
-			}
-			e.writeError(w, e.getErrorCode(err), err, gctx)
+			e.rejectInbound(w, pipe, gctx, err)
 			return
 		}
 	}
@@ -268,6 +300,28 @@ func (e *Engine) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	gctx.Err = invokeErr
+
+	// Remove local interaction binding once upstream deletes it or confirms it no longer exists.
+	if gctx.RequestType == RequestTypeGeminiInteractions &&
+		gctx.InteractionOp == InteractionOpDelete &&
+		(invokeErr == nil || (gctx.UpstreamResponse != nil && gctx.UpstreamResponse.StatusCode == http.StatusNotFound)) &&
+		e.stateStore != nil &&
+		gctx.InteractionID != "" {
+		delCtx := gctx.Ctx
+		if delCtx == nil {
+			delCtx = context.Background()
+		} else if delCtx.Err() != nil {
+			delCtx = context.WithoutCancel(delCtx)
+		}
+		if err := e.stateStore.DeleteInteractionBinding(delCtx, gctx.InteractionID); err != nil {
+			if l := gctx.Logger(e.logger); l != nil {
+				l.Warn("failed to delete interaction binding",
+					zap.String("interaction_id", gctx.InteractionID),
+					zap.Error(err),
+				)
+			}
+		}
+	}
 
 	// 5. Execute OutboundFilters
 	for _, f := range pipe.OutboundFilters {
@@ -301,6 +355,10 @@ func (e *Engine) HandleRequest(w http.ResponseWriter, r *http.Request) {
 			}
 		case RequestTypeMessages:
 			if gctx.GetTagValue("message_stop_sent") != "true" {
+				gctx.Err = fmt.Errorf("upstream stream closed prematurely without completion event")
+			}
+		case RequestTypeGeminiInteractions:
+			if !gctx.InteractionBackground && gctx.GetTagValue("interaction_terminal_sent") != "true" {
 				gctx.Err = fmt.Errorf("upstream stream closed prematurely without completion event")
 			}
 		}
@@ -361,16 +419,177 @@ func (e *Engine) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Stream responses are written by ProviderInvoker; non-stream needs JSON write
+	// Stream responses are written by ProviderInvoker; non-stream needs JSON/status write
 	if !gctx.IsStream {
-		if gctx.Response != nil {
-			e.writeJSON(w, gctx.Response)
-		} else if gctx.UpstreamBody != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(gctx.UpstreamBody)))
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(gctx.UpstreamBody)
+		e.writeNonStreamResponse(w, gctx)
+	}
+}
+
+func (e *Engine) rejectInbound(w http.ResponseWriter, pipe *Pipeline, gctx *GatewayContext, err error) {
+	gctx.Err = err
+	if gctx.TrackLimitReservations {
+		if settlement, ok := e.filterRegistry["token_settlement"].(interface{ SettleLimits(*GatewayContext) error }); ok {
+			if settleErr := settlement.SettleLimits(gctx); settleErr != nil {
+				e.logger.Error("smart inbound quota settlement failed", zap.Error(settleErr))
+			}
 		}
+	}
+	if pipe != nil {
+		for _, outf := range pipe.OutboundFilters {
+			if _, ok := outf.(InboundSafeFilter); ok {
+				_ = outf.OnResponse(gctx)
+			}
+		}
+	}
+	e.writeError(w, e.getErrorCode(err), err, gctx)
+}
+
+func (e *Engine) resolveControlInteractionBinding(gctx *GatewayContext) error {
+	if gctx == nil || gctx.RequestType != RequestTypeGeminiInteractions {
+		return nil
+	}
+	switch gctx.InteractionOp {
+	case InteractionOpGet, InteractionOpCancel, InteractionOpDelete:
+	default:
+		return nil
+	}
+
+	if e.stateStore == nil || gctx.InteractionID == "" {
+		return NewInteractionHTTPError(http.StatusNotFound, "interaction not found")
+	}
+
+	ctx := gctx.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	binding, err := e.stateStore.GetInteractionBinding(ctx, gctx.InteractionID)
+	if err != nil {
+		return NewInteractionHTTPError(http.StatusServiceUnavailable, "interaction store unavailable")
+	}
+	if binding == nil || !interactionBindingMatchesOwner(binding, gctx) {
+		return NewInteractionHTTPError(http.StatusNotFound, "interaction not found")
+	}
+
+	gctx.Model = binding.Model
+	gctx.OriginalModel = binding.Model
+	gctx.PinnedEndpointID = binding.EndpointID
+	gctx.PinnedUpstreamKeyHash = binding.UpstreamKeyHash
+	gctx.PinEndpointRequired = true
+	gctx.InteractionUsageSettled = binding.UsageSettled
+	return nil
+}
+
+func (e *Engine) prepareCreateInteractionBinding(gctx *GatewayContext, logicalModel string) error {
+	if gctx == nil || gctx.RequestType != RequestTypeGeminiInteractions || gctx.InteractionOp != InteractionOpCreate {
+		return nil
+	}
+
+	if gctx.PreviousInteractionID != "" {
+		if e.stateStore == nil {
+			gctx.PreviousInteractionUnbound = true
+		} else {
+			ctx := gctx.Ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			prev, err := e.stateStore.GetInteractionBinding(ctx, gctx.PreviousInteractionID)
+			if err != nil {
+				return NewInteractionHTTPError(http.StatusServiceUnavailable, "interaction store unavailable")
+			}
+			switch {
+			case prev == nil:
+				gctx.PreviousInteractionUnbound = true
+			case !interactionBindingMatchesOwner(prev, gctx):
+				return NewInteractionHTTPError(http.StatusNotFound, "interaction not found")
+			case logicalModel == prev.Model:
+				gctx.PinnedEndpointID = prev.EndpointID
+				gctx.PinnedUpstreamKeyHash = prev.UpstreamKeyHash
+				gctx.PinEndpointRequired = true
+			default:
+				gctx.PinnedProviderCode = prev.ProviderCode
+				gctx.PinnedUpstreamKeyHash = prev.UpstreamKeyHash
+				gctx.PinEndpointRequired = true
+			}
+		}
+	}
+
+	if gctx.InteractionStore != nil && !*gctx.InteractionStore {
+		return nil
+	}
+
+	ttl := gctx.InteractionBindingTTL
+	if ttl <= 0 {
+		ttl = e.effectiveInteractionBindingTTL()
+	}
+	var savedID string
+	gctx.OnInteractionCreated = func(interactionID string) {
+		if interactionID == "" || interactionID == savedID || e.stateStore == nil {
+			return
+		}
+		if gctx.InteractionStore != nil && !*gctx.InteractionStore {
+			return
+		}
+		var endpointID, providerCode, upstreamKeyHash string
+		if gctx.SelectedEndpoint != nil {
+			endpointID = gctx.SelectedEndpoint.ID
+			providerCode = gctx.SelectedEndpoint.ProviderCode
+			if providerCode == "" {
+				providerCode = gctx.SelectedEndpoint.Provider
+			}
+			upstreamKeyHash = HashUpstreamKey(gctx.SelectedEndpoint.APIKey)
+		}
+		saveCtx := gctx.Ctx
+		if saveCtx == nil {
+			saveCtx = context.Background()
+		} else if saveCtx.Err() != nil {
+			saveCtx = context.WithoutCancel(saveCtx)
+		}
+		binding := &InteractionBinding{
+			InteractionID:   interactionID,
+			EndpointID:      endpointID,
+			ProviderCode:    providerCode,
+			UpstreamKeyHash: upstreamKeyHash,
+			Model:           logicalModel,
+			Tenant:          gctx.Tenant,
+			UserID:          gctx.UserID,
+			APIKeyHash:      gctx.APIKeyHash,
+			Background:      gctx.InteractionBackground,
+			UsageSettled:    false,
+			CreatedAt:       time.Now().UTC(),
+		}
+		if err := e.stateStore.SaveInteractionBinding(saveCtx, binding, ttl); err != nil {
+			if l := gctx.Logger(e.logger); l != nil {
+				l.Warn("failed to save interaction binding",
+					zap.String("interaction_id", interactionID),
+					zap.Error(err),
+				)
+			}
+			return
+		}
+		savedID = interactionID
+	}
+	return nil
+}
+
+func interactionBindingMatchesOwner(b *InteractionBinding, gctx *GatewayContext) bool {
+	if b == nil || gctx == nil {
+		return false
+	}
+	switch {
+	case b.Tenant != "":
+		if gctx.Tenant != b.Tenant {
+			return false
+		}
+		if b.UserID != "" && gctx.UserID != b.UserID {
+			return false
+		}
+		return true
+	case b.UserID != "":
+		return gctx.Tenant == "" && gctx.UserID == b.UserID
+	case b.APIKeyHash != "":
+		return gctx.APIKeyHash == b.APIKeyHash
+	default:
+		return gctx.Tenant == "" && gctx.UserID == "" && gctx.APIKeyHash == ""
 	}
 }
 

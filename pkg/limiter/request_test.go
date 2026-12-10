@@ -61,6 +61,34 @@ func (m *mockRequestStore) UpdateEMA(ctx context.Context, key string, actual int
 	return 0, nil
 }
 
+func (m *mockRequestStore) SaveInteractionBinding(ctx context.Context, binding *core.InteractionBinding, ttl time.Duration) error {
+	if m.StateStore != nil {
+		return m.StateStore.SaveInteractionBinding(ctx, binding, ttl)
+	}
+	return nil
+}
+
+func (m *mockRequestStore) GetInteractionBinding(ctx context.Context, interactionID string) (*core.InteractionBinding, error) {
+	if m.StateStore != nil {
+		return m.StateStore.GetInteractionBinding(ctx, interactionID)
+	}
+	return nil, nil
+}
+
+func (m *mockRequestStore) DeleteInteractionBinding(ctx context.Context, interactionID string) error {
+	if m.StateStore != nil {
+		return m.StateStore.DeleteInteractionBinding(ctx, interactionID)
+	}
+	return nil
+}
+
+func (m *mockRequestStore) ClaimInteractionUsageSettlement(ctx context.Context, interactionID string, ttl time.Duration) (bool, error) {
+	if m.StateStore != nil {
+		return m.StateStore.ClaimInteractionUsageSettlement(ctx, interactionID, ttl)
+	}
+	return false, nil
+}
+
 func TestRequestLimitExecutor_Execute(t *testing.T) {
 	gctx := &core.GatewayContext{
 		UserID: "user-123",

@@ -14,6 +14,7 @@ func addDefaultPipelines(pipelines map[string]*core.PipelineConfig, hasAuth bool
 		{"messages", core.RequestTypeMessages},
 		{"responses", core.RequestTypeResponses},
 		{"gemini_generate_content", core.RequestTypeGeminiGenerateContent},
+		{"gemini_interactions", core.RequestTypeGeminiInteractions},
 	}
 	for _, d := range defaults {
 		if _, exists := pipelines[d.name]; !exists {
@@ -40,6 +41,9 @@ func newDefaultPipeline(name string, kind core.RequestType, hasAuth bool) *core.
 	}
 	if kind == core.RequestTypeGeminiGenerateContent {
 		p.Invoker.Routers = []string{"capability", "tenant_endpoint", "tag", "circuit_breaker", "priority"}
+	}
+	if kind == core.RequestTypeGeminiInteractions {
+		p.Invoker.Routers = []string{"pinned_endpoint", "capability", "tenant_endpoint", "tag", "circuit_breaker", "priority"}
 	}
 	return p
 }

@@ -16,8 +16,11 @@ func (e *Engine) writeError(w http.ResponseWriter, code int, err error, gctx *Ga
 	}
 
 	var dialectRejection ChatDialectError
+	var interactionRejection *InteractionHTTPError
 	if errors.As(err, &dialectRejection) {
 		code = dialectRejection.Code()
+	} else if errors.As(err, &interactionRejection) {
+		code = interactionRejection.Code()
 	} else if gctx != nil && gctx.Policy != nil && len(gctx.Policy.CircuitBreakPolicies) > 0 {
 		// Dynamic circuit breaker degrade response config.
 		degrade := gctx.Policy.CircuitBreakPolicies[0].DegradeConfig
@@ -57,13 +60,40 @@ func (e *Engine) writeJSON(w http.ResponseWriter, v interface{}) {
 	_, _ = w.Write(data)
 }
 
+// writeNonStreamResponse writes the non-streaming response body and headers.
+func (e *Engine) writeNonStreamResponse(w http.ResponseWriter, gctx *GatewayContext) {
+	if gctx.Response != nil {
+		e.writeJSON(w, gctx.Response)
+		return
+	}
+	if gctx.UpstreamResponse != nil && gctx.UpstreamResponse.StatusCode == http.StatusNoContent {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if gctx.UpstreamBody != nil {
+		statusCode := http.StatusOK
+		if gctx.UpstreamResponse != nil && gctx.UpstreamResponse.StatusCode >= 200 && gctx.UpstreamResponse.StatusCode < 300 {
+			statusCode = gctx.UpstreamResponse.StatusCode
+		}
+		if len(gctx.UpstreamBody) > 0 {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(gctx.UpstreamBody)))
+		w.WriteHeader(statusCode)
+		if len(gctx.UpstreamBody) > 0 {
+			_, _ = w.Write(gctx.UpstreamBody)
+		}
+	}
+}
+
 // getErrorCode extracts the HTTP status code from an error.
 func (e *Engine) getErrorCode(err error) int {
-	// 1. Check if error implements Code() int method (interface assertion)
+	// 1. Check if error implements Code() int method (interface assertion, unwrapping chains)
 	type codeGetter interface {
 		Code() int
 	}
-	if cg, ok := err.(codeGetter); ok {
+	var cg codeGetter
+	if errors.As(err, &cg) {
 		code := cg.Code()
 		if code >= 400 && code < 600 {
 			return code

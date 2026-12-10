@@ -67,6 +67,12 @@ func InitLLMRouter(deps RouterDeps, r *gin.RouterGroup) {
 
 		// Gemini 原生生成协议
 		llmGroup.POST("/models/*modelMethod", deps.LLMHandler.GeminiGenerateContent)
+
+		// Gemini Interactions API
+		llmGroup.POST("/interactions", deps.LLMHandler.GeminiInteractions)
+		llmGroup.GET("/interactions/:id", deps.LLMHandler.GeminiInteractions)
+		llmGroup.POST("/interactions/:id/cancel", deps.LLMHandler.GeminiInteractions)
+		llmGroup.DELETE("/interactions/:id", deps.LLMHandler.GeminiInteractions)
 	}
 }
 
@@ -103,4 +109,8 @@ func InitGeminiRouter(deps RouterDeps, r *gin.RouterGroup) {
 
 	geminiGroup.GET("/models", deps.LLMHandler.ListModels)
 	geminiGroup.POST("/models/*modelMethod", deps.LLMHandler.GeminiGenerateContent)
+	geminiGroup.POST("/interactions", deps.LLMHandler.GeminiInteractions)
+	geminiGroup.GET("/interactions/:id", deps.LLMHandler.GeminiInteractions)
+	geminiGroup.POST("/interactions/:id/cancel", deps.LLMHandler.GeminiInteractions)
+	geminiGroup.DELETE("/interactions/:id", deps.LLMHandler.GeminiInteractions)
 }

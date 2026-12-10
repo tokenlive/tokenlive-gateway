@@ -52,7 +52,7 @@ func (pi *ProviderInvoker) Invoke(gctx *core.GatewayContext) error {
 		effectiveModel := pi.endpoint.EffectiveModel()
 		if effectiveModel != "" && (effectiveModel != originalModel || (gctx.OriginalModel != "" && effectiveModel != gctx.OriginalModel)) {
 			gctx.Model = effectiveModel
-			if gctx.RequestType != core.RequestTypeGeminiGenerateContent {
+			if shouldRewriteModelInRawBody(gctx) {
 				originalRawBody = gctx.RawBody
 				gctx.RawBody = replaceModelInBody(gctx.RawBody, effectiveModel)
 			}
@@ -70,6 +70,19 @@ func (pi *ProviderInvoker) Invoke(gctx *core.GatewayContext) error {
 
 func (pi *ProviderInvoker) Endpoint() *core.Endpoint {
 	return pi.endpoint
+}
+
+func shouldRewriteModelInRawBody(gctx *core.GatewayContext) bool {
+	if gctx == nil || len(gctx.RawBody) == 0 {
+		return false
+	}
+	if gctx.RequestType == core.RequestTypeGeminiGenerateContent {
+		return false
+	}
+	if gctx.RequestType == core.RequestTypeGeminiInteractions && gctx.InteractionOp != core.InteractionOpCreate {
+		return false
+	}
+	return true
 }
 
 // replaceModelInBody sets the "model" field in a JSON request body.

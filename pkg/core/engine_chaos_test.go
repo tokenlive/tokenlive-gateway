@@ -180,6 +180,22 @@ func (s *chaosStateStore) UpdateEMA(ctx context.Context, key string, actual int6
 	return 0, nil
 }
 
+func (s *chaosStateStore) SaveInteractionBinding(ctx context.Context, binding *core.InteractionBinding, ttl time.Duration) error {
+	return nil
+}
+
+func (s *chaosStateStore) GetInteractionBinding(ctx context.Context, interactionID string) (*core.InteractionBinding, error) {
+	return nil, nil
+}
+
+func (s *chaosStateStore) DeleteInteractionBinding(ctx context.Context, interactionID string) error {
+	return nil
+}
+
+func (s *chaosStateStore) ClaimInteractionUsageSettlement(ctx context.Context, interactionID string, ttl time.Duration) (bool, error) {
+	return false, nil
+}
+
 func (s *chaosStateStore) Close() error { return nil }
 
 // ===== Mocks for Chaos Discovery =====

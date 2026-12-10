@@ -3,12 +3,15 @@ package store
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/tokenlive/tokenlive-gateway/pkg/core"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -28,9 +31,13 @@ var recordLatencyScript string
 //go:embed lua/update_ema.lua
 var updateEMAScript string
 
+//go:embed lua/claim_interaction_usage.lua
+var claimInteractionUsageScript string
+
 const (
-	redisLatencyMaxSamples = 1000
-	redisLatencyKeyTTL     = 7 * 24 * time.Hour // drop latency keys idle for 7 days
+	redisLatencyMaxSamples       = 1000
+	redisLatencyKeyTTL           = 7 * 24 * time.Hour // drop latency keys idle for 7 days
+	defaultInteractionBindingTTL = 7 * 24 * time.Hour
 )
 
 // RedisStateStoreConfig configures RedisStateStore.
@@ -54,11 +61,12 @@ type RedisStateStore struct {
 	// nowFunc returns current time; overridable in tests (default time.Now).
 	nowFunc func() time.Time
 
-	rateLimitIncrScript   *redis.Script
-	rateLimitRefundScript *redis.Script
-	rateLimitTakeScript   *redis.Script
-	recordLatencyScript   *redis.Script
-	updateEMAScript       *redis.Script
+	rateLimitIncrScript         *redis.Script
+	rateLimitRefundScript       *redis.Script
+	rateLimitTakeScript         *redis.Script
+	recordLatencyScript         *redis.Script
+	updateEMAScript             *redis.Script
+	claimInteractionUsageScript *redis.Script
 }
 
 // NewRedisStateStore creates a RedisStateStore.
@@ -91,11 +99,12 @@ func NewRedisStateStore(client redis.Cmdable, cfg *RedisStateStoreConfig) *Redis
 		latencyMax: latencyMax,
 		nowFunc:    time.Now,
 
-		rateLimitIncrScript:   redis.NewScript(rateLimitIncrScript),
-		rateLimitRefundScript: redis.NewScript(rateLimitRefundScript),
-		rateLimitTakeScript:   redis.NewScript(rateLimitTakeScript),
-		recordLatencyScript:   redis.NewScript(recordLatencyScript),
-		updateEMAScript:       redis.NewScript(updateEMAScript),
+		rateLimitIncrScript:         redis.NewScript(rateLimitIncrScript),
+		rateLimitRefundScript:       redis.NewScript(rateLimitRefundScript),
+		rateLimitTakeScript:         redis.NewScript(rateLimitTakeScript),
+		recordLatencyScript:         redis.NewScript(recordLatencyScript),
+		updateEMAScript:             redis.NewScript(updateEMAScript),
+		claimInteractionUsageScript: redis.NewScript(claimInteractionUsageScript),
 	}
 }
 
@@ -290,6 +299,129 @@ func (s *RedisStateStore) GetEMA(ctx context.Context, key string) (float64, erro
 		return 0, err
 	}
 	return val, nil
+}
+
+// --- Gemini Interactions ---
+
+// SaveInteractionBinding persists a Gemini interaction binding as a Redis Hash with TTL.
+func (s *RedisStateStore) SaveInteractionBinding(ctx context.Context, binding *core.InteractionBinding, ttl time.Duration) error {
+	if binding == nil || binding.InteractionID == "" {
+		return errors.New("interaction binding and interaction_id are required")
+	}
+	if ttl <= 0 {
+		ttl = defaultInteractionBindingTTL
+	}
+	createdAt := binding.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = s.now().UTC()
+	} else {
+		createdAt = createdAt.UTC()
+	}
+
+	redisKey := s.key("interaction", binding.InteractionID)
+	fields := map[string]any{
+		"interaction_id":    binding.InteractionID,
+		"endpoint_id":       binding.EndpointID,
+		"provider_code":     binding.ProviderCode,
+		"upstream_key_hash": binding.UpstreamKeyHash,
+		"model":             binding.Model,
+		"tenant":            binding.Tenant,
+		"user_id":           binding.UserID,
+		"api_key_hash":      binding.APIKeyHash,
+		"background":        formatRedisBool(binding.Background),
+		"usage_settled":     formatRedisBool(binding.UsageSettled),
+		"created_at":        createdAt.Format(time.RFC3339Nano),
+	}
+
+	pipe := s.client.TxPipeline()
+	pipe.HSet(ctx, redisKey, fields)
+	pipe.PExpire(ctx, redisKey, ttl)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("redis save interaction binding: %w", err)
+	}
+	return nil
+}
+
+// GetInteractionBinding retrieves a Gemini interaction binding, returning (nil, nil) when missing or expired.
+func (s *RedisStateStore) GetInteractionBinding(ctx context.Context, interactionID string) (*core.InteractionBinding, error) {
+	if interactionID == "" {
+		return nil, nil
+	}
+	redisKey := s.key("interaction", interactionID)
+	vals, err := s.client.HGetAll(ctx, redisKey).Result()
+	if err != nil {
+		return nil, fmt.Errorf("redis get interaction binding: %w", err)
+	}
+	if len(vals) == 0 {
+		return nil, nil
+	}
+
+	var createdAt time.Time
+	if raw := vals["created_at"]; raw != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return nil, fmt.Errorf("redis parse interaction binding created_at: %w", err)
+		}
+		createdAt = parsed
+	}
+
+	return &core.InteractionBinding{
+		InteractionID:   vals["interaction_id"],
+		EndpointID:      vals["endpoint_id"],
+		ProviderCode:    vals["provider_code"],
+		UpstreamKeyHash: vals["upstream_key_hash"],
+		Model:           vals["model"],
+		Tenant:          vals["tenant"],
+		UserID:          vals["user_id"],
+		APIKeyHash:      vals["api_key_hash"],
+		Background:      vals["background"] == "1",
+		UsageSettled:    vals["usage_settled"] == "1",
+		CreatedAt:       createdAt,
+	}, nil
+}
+
+// DeleteInteractionBinding removes a Gemini interaction binding, ignoring missing keys.
+func (s *RedisStateStore) DeleteInteractionBinding(ctx context.Context, interactionID string) error {
+	if interactionID == "" {
+		return nil
+	}
+	if err := s.client.Del(ctx, s.key("interaction", interactionID)).Err(); err != nil {
+		return fmt.Errorf("redis delete interaction binding: %w", err)
+	}
+	return nil
+}
+
+// ClaimInteractionUsageSettlement atomically marks a binding's usage as settled on the first claim.
+func (s *RedisStateStore) ClaimInteractionUsageSettlement(ctx context.Context, interactionID string, ttl time.Duration) (bool, error) {
+	if interactionID == "" {
+		return false, errors.New("interaction_id is required")
+	}
+	ttlMs := ttl.Milliseconds()
+	if ttlMs < 0 {
+		ttlMs = 0
+	}
+	res, err := s.claimInteractionUsageScript.Eval(ctx, s.client,
+		[]string{s.key("interaction", interactionID)},
+		ttlMs,
+	).Int64()
+	if err != nil {
+		return false, fmt.Errorf("redis claim interaction usage settlement: %w", err)
+	}
+	return res == 1, nil
+}
+
+func formatRedisBool(v bool) string {
+	if v {
+		return "1"
+	}
+	return "0"
+}
+
+func (s *RedisStateStore) now() time.Time {
+	if s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
 }
 
 // Close closes the Redis connection if the client is closable.

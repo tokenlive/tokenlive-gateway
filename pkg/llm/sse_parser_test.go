@@ -1,7 +1,13 @@
 package llm
 
 import (
+	"net/http/httptest"
+	"reflect"
 	"testing"
+	"time"
+
+	"github.com/tokenlive/tokenlive-gateway/pkg/core"
+	"github.com/tokenlive/tokenlive-gateway/pkg/usage"
 )
 
 func TestSSEParser_ParseSimpleEvent(t *testing.T) {
@@ -151,5 +157,78 @@ func TestSSEParser_PreservesWhitespaceAndIndentation(t *testing.T) {
 	expected := "  def hello():\n      print(\"world\")\n\n+    return True"
 	if events[0].Data != expected {
 		t.Errorf("expected:\n%q\ngot:\n%q", expected, events[0].Data)
+	}
+}
+
+func TestSSEParser_CapturesEventHeader(t *testing.T) {
+	p := NewSSEParser()
+	events := p.Feed([]byte("event: interaction.completed\ndata: {\"status\":\"completed\"}\n\n"))
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(events))
+	}
+	if events[0].Event != "interaction.completed" {
+		t.Fatalf("Event = %q, want %q", events[0].Event, "interaction.completed")
+	}
+	if events[0].Data != `{"status":"completed"}` {
+		t.Fatalf("Data = %q", events[0].Data)
+	}
+	if events[0].Done {
+		t.Fatal("expected Done=false")
+	}
+}
+
+func TestSSEInterceptWriter_WithEventObserver(t *testing.T) {
+	rec := httptest.NewRecorder()
+	gctx := &core.GatewayContext{
+		Ctx:            t.Context(),
+		ResponseWriter: rec,
+		StartTime:      time.Now(),
+		IsStream:       true,
+		RequestType:    core.RequestTypeGeminiInteractions,
+		SelectedEndpoint: &core.Endpoint{
+			ProviderProtocol: "gemini",
+		},
+	}
+
+	var observed []SSEEvent
+	w := NewSSEInterceptWriter(gctx,
+		WithTokenExtractor(usage.GeminiInteractions),
+		WithEventObserver(func(ev SSEEvent) {
+			observed = append(observed, ev)
+		}),
+	)
+
+	chunk1 := "event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\"}}\n\n"
+	chunk2 := "event: step.delta\ndata: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"Hi\"}}\n\n"
+	chunk3 := "data: [DONE]\n\n"
+
+	for _, c := range []string{chunk1, chunk2, chunk3} {
+		if _, err := w.Write([]byte(c)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+
+	want := []SSEEvent{
+		{Event: "interaction.created", Data: `{"event_type":"interaction.created","interaction":{"id":"int_1"}}`},
+		{Event: "step.delta", Data: `{"event_type":"step.delta","delta":{"type":"text","text":"Hi"}}`},
+		{Data: "[DONE]", Done: true},
+	}
+	if !reflect.DeepEqual(observed, want) {
+		t.Fatalf("observed events = %#v, want %#v", observed, want)
+	}
+}
+
+func TestExtractContentLength_GeminiInteractionsStepDelta(t *testing.T) {
+	if got := ExtractContentLength("gemini", `{"event_type":"step.delta","delta":{"type":"text","text":"Hello"}}`); got != 5 {
+		t.Fatalf("step.delta text len = %d, want 5", got)
+	}
+	if got := ExtractContentLength("gemini", `{"event_type":"step.delta","delta":{"text":"World!"}}`); got != 6 {
+		t.Fatalf("step.delta text without type len = %d, want 6", got)
+	}
+	if got := ExtractContentLength("gemini", `{"event_type":"step.delta","delta":{"type":"thought_signature","signature":"opaque"}}`); got != 0 {
+		t.Fatalf("thought_signature without text len = %d, want 0", got)
+	}
+	if got := ExtractContentLength("gemini", `{"candidates":[{"content":{"parts":[{"text":"Hel"},{"text":"lo"}]}}]}`); got != 5 {
+		t.Fatalf("legacy candidates len = %d, want 5", got)
 	}
 }

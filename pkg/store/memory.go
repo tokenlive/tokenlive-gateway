@@ -5,7 +5,11 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/tokenlive/tokenlive-gateway/pkg/core"
 )
+
+const maxInteractionPurgePerWrite = 64
 
 var (
 	// ErrKeyNotFound is returned when a key does not exist.
@@ -160,6 +164,11 @@ type emaEntry struct {
 	val float64
 }
 
+type interactionBindingEntry struct {
+	binding   core.InteractionBinding
+	expiresAt time.Time
+}
+
 // ---------- MemoryStateStore ----------
 
 // MemoryStateStore is an in-memory StateStore for single-instance and tests.
@@ -170,6 +179,8 @@ type MemoryStateStore struct {
 	latencies    map[string]*latencyRing
 	ttfts        map[string]*latencyRing // TTFT series, separate from total latency
 	emas         map[string]*emaEntry
+	interactions map[string]interactionBindingEntry
+	nowFunc      func() time.Time
 }
 
 // NewMemoryStateStore creates a MemoryStateStore.
@@ -180,6 +191,8 @@ func NewMemoryStateStore() *MemoryStateStore {
 		latencies:    make(map[string]*latencyRing),
 		ttfts:        make(map[string]*latencyRing),
 		emas:         make(map[string]*emaEntry),
+		interactions: make(map[string]interactionBindingEntry),
+		nowFunc:      time.Now,
 	}
 }
 
@@ -355,6 +368,135 @@ func (s *MemoryStateStore) GetEMA(ctx context.Context, key string) (float64, err
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.val, nil
+}
+
+// --- Gemini Interactions ---
+
+func (s *MemoryStateStore) now() time.Time {
+	if s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
+}
+
+func isInteractionBindingExpired(entry interactionBindingEntry, now time.Time) bool {
+	return !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt)
+}
+
+// SaveInteractionBinding stores a defensive copy of binding with TTL, defaulting to 7 days if ttl <= 0.
+func (s *MemoryStateStore) SaveInteractionBinding(ctx context.Context, binding *core.InteractionBinding, ttl time.Duration) error {
+	if binding == nil || binding.InteractionID == "" {
+		return errors.New("interaction binding and interaction_id are required")
+	}
+	if ttl <= 0 {
+		ttl = defaultInteractionBindingTTL
+	}
+	now := s.now()
+	stored := *binding
+	if stored.CreatedAt.IsZero() {
+		stored.CreatedAt = now.UTC()
+	} else {
+		stored.CreatedAt = stored.CreatedAt.UTC()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.interactions == nil {
+		s.interactions = make(map[string]interactionBindingEntry)
+	} else {
+		scanned := 0
+		for k, entry := range s.interactions {
+			if isInteractionBindingExpired(entry, now) {
+				delete(s.interactions, k)
+			}
+			scanned++
+			if scanned >= maxInteractionPurgePerWrite {
+				break
+			}
+		}
+	}
+
+	s.interactions[stored.InteractionID] = interactionBindingEntry{
+		binding:   stored,
+		expiresAt: now.Add(ttl),
+	}
+	return nil
+}
+
+// GetInteractionBinding returns a defensive copy of the binding, or (nil, nil) when missing or expired.
+func (s *MemoryStateStore) GetInteractionBinding(ctx context.Context, interactionID string) (*core.InteractionBinding, error) {
+	if interactionID == "" {
+		return nil, nil
+	}
+	now := s.now()
+
+	s.mu.RLock()
+	entry, ok := s.interactions[interactionID]
+	if !ok {
+		s.mu.RUnlock()
+		return nil, nil
+	}
+	if !isInteractionBindingExpired(entry, now) {
+		copied := entry.binding
+		s.mu.RUnlock()
+		return &copied, nil
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok = s.interactions[interactionID]
+	if !ok {
+		return nil, nil
+	}
+	if isInteractionBindingExpired(entry, now) {
+		delete(s.interactions, interactionID)
+		return nil, nil
+	}
+	copied := entry.binding
+	return &copied, nil
+}
+
+// DeleteInteractionBinding removes the interaction binding if present.
+func (s *MemoryStateStore) DeleteInteractionBinding(ctx context.Context, interactionID string) error {
+	if interactionID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	delete(s.interactions, interactionID)
+	s.mu.Unlock()
+	return nil
+}
+
+// ClaimInteractionUsageSettlement atomically sets UsageSettled=true on the first claim for an active binding.
+func (s *MemoryStateStore) ClaimInteractionUsageSettlement(ctx context.Context, interactionID string, ttl time.Duration) (bool, error) {
+	if interactionID == "" {
+		return false, errors.New("interaction_id is required")
+	}
+	now := s.now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.interactions[interactionID]
+	if !ok {
+		return false, nil
+	}
+	if isInteractionBindingExpired(entry, now) {
+		delete(s.interactions, interactionID)
+		return false, nil
+	}
+	if entry.binding.UsageSettled {
+		return false, nil
+	}
+
+	entry.binding.UsageSettled = true
+	if entry.expiresAt.IsZero() && ttl > 0 {
+		entry.expiresAt = now.Add(ttl)
+	}
+	s.interactions[interactionID] = entry
+	return true, nil
 }
 
 // Close is a no-op for MemoryStateStore.

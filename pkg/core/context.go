@@ -19,6 +19,16 @@ var ErrGatewayFirstByteTimeout = errors.New("gateway policy timeout: first byte 
 // It is not an upstream provider failure and must not affect retry or circuit-breaker health.
 var ErrClientDisconnected = errors.New("client disconnected")
 
+// InteractionOp identifies the Gemini Interactions API lifecycle operation.
+type InteractionOp string
+
+const (
+	InteractionOpCreate InteractionOp = "create"
+	InteractionOpGet    InteractionOp = "get"
+	InteractionOpCancel InteractionOp = "cancel"
+	InteractionOpDelete InteractionOp = "delete"
+)
+
 // GatewayContext is the request context threaded through the entire pipeline.
 // Does not implement context.Context (strong-typed fields preferred).
 type GatewayContext struct {
@@ -31,6 +41,21 @@ type GatewayContext struct {
 	RequestType       RequestType
 	OriginalModel     string
 	IsStream          bool
+
+	// Gemini Interactions lifecycle & stateful routing fields
+	InteractionOp              InteractionOp
+	InteractionID              string
+	PreviousInteractionID      string
+	InteractionStore           *bool
+	InteractionBackground      bool
+	InteractionBindingTTL      time.Duration
+	PinnedEndpointID           string
+	PinnedProviderCode         string
+	PinnedUpstreamKeyHash      string
+	PinEndpointRequired        bool
+	PreviousInteractionUnbound bool
+	InteractionUsageSettled    bool
+	OnInteractionCreated       func(interactionID string) `json:"-"`
 
 	// Populated by InboundFilter
 	APIKey      string
@@ -80,9 +105,10 @@ type GatewayContext struct {
 	PolicyEventEmitted  bool `json:"-"` // Set true after ClusterInvoker emits a policy-error event; OutboundFilter suppresses fallback event accordingly
 	InputTokens         int
 	OutputTokens        int
-	CachedTokens        int // tokens from cache hit/read
-	CacheCreationTokens int // tokens from cache creation/write
-	TransmittedChars    int // response chars sent to client (used to estimate tokens on abnormal disconnect)
+	CachedTokens        int  // tokens from cache hit/read
+	CacheCreationTokens int  // tokens from cache creation/write
+	UsageObserved       bool // true when ObserveUsage observed at least one upstream usage field
+	TransmittedChars    int  // response chars sent to client (used to estimate tokens on abnormal disconnect)
 	Cost                float64
 	Response            interface{}
 	Err                 error
@@ -100,6 +126,9 @@ var perAttemptTagKeys = []string{
 	"anthropic_stop_reason",
 	"stream_saw_done",
 	"transmitted_chars",
+	"interaction_id",
+	"interaction_terminal_sent",
+	"interaction_status",
 }
 
 // ResetAttempt clears per-attempt fields and token stats to prevent stale values on retry.
@@ -117,10 +146,14 @@ func (c *GatewayContext) ResetAttempt() {
 	c.OutputTokens = 0
 	c.CachedTokens = 0
 	c.CacheCreationTokens = 0
+	c.UsageObserved = false
 	c.TransmittedChars = 0
 	c.Cost = 0
 	c.Response = nil
 	c.Err = nil
+	if c.InteractionOp == InteractionOpCreate {
+		c.InteractionID = ""
+	}
 
 	// Clear dynamic tags related to this attempt
 	if c.Tags != nil {

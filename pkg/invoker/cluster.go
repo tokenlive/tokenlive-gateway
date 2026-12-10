@@ -92,7 +92,7 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 	var lastBody []byte
 	var lastUpstreamErr error
 	var hasPhysicalCall bool
-	var lastSelectedEndpointID string
+	var lastSelectedEndpointKey string
 
 	// TotalTimeout in ms: default 60s non-stream, 10m stream
 	totalTimeout := 60000
@@ -141,6 +141,10 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 
 		gctx.ResetAttempt()
 
+		if gctx.FatalErr != nil {
+			return gctx.FatalErr
+		}
+
 		// Discovery
 		endpoints, err := ci.discovery.List(gctx.Ctx, gctx.Model)
 		if err != nil {
@@ -150,7 +154,10 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 		}
 
 		if len(endpoints) == 0 {
-			lastErr = core.ErrNoAvailableEndpoint
+			if gctx != nil && gctx.PinEndpointRequired && hasPhysicalCall && lastErr != nil {
+				break
+			}
+			lastErr = noEndpointError(gctx)
 			return lastErr
 		}
 
@@ -163,7 +170,10 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 		}
 
 		if len(filtered) == 0 {
-			lastErr = core.ErrNoAvailableEndpoint
+			if gctx != nil && gctx.PinEndpointRequired && hasPhysicalCall && lastErr != nil {
+				break
+			}
+			lastErr = noEndpointError(gctx)
 			return lastErr
 		}
 
@@ -173,7 +183,15 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 			zap.Int("filtered_count", len(filtered)),
 			zap.Strings("filtered_endpoints", endpointIDs(filtered)),
 		)
+		unboundChecked := false
 		for _, router := range ci.routerChain {
+			if !unboundChecked && gctx.PreviousInteractionUnbound && (router.Name() == "circuit_breaker" || router.Name() == "priority") {
+				unboundChecked = true
+				if len(filtered) > 1 {
+					gctx.FatalErr = core.NewInteractionHTTPError(http.StatusNotFound, "interaction not found")
+					return gctx.FatalErr
+				}
+			}
 			before := len(filtered)
 			filtered = router.Route(gctx, filtered)
 			after := len(filtered)
@@ -198,13 +216,19 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 				break
 			}
 		}
-		if len(filtered) == 0 {
-			lastErr = core.ErrNoAvailableEndpoint
-			return lastErr
+		if !unboundChecked && gctx.PreviousInteractionUnbound && len(filtered) > 1 {
+			gctx.FatalErr = core.NewInteractionHTTPError(http.StatusNotFound, "interaction not found")
+			return gctx.FatalErr
 		}
-
 		if gctx.FatalErr != nil {
 			return gctx.FatalErr
+		}
+		if len(filtered) == 0 {
+			if gctx != nil && gctx.PinEndpointRequired && hasPhysicalCall && lastErr != nil {
+				break
+			}
+			lastErr = noEndpointError(gctx)
+			return lastErr
 		}
 
 		// Pick LoadBalancer dynamically
@@ -236,19 +260,26 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 		}
 
 		var invoker core.Invoker
-		if lbStrategy == "round_robin" && lastSelectedEndpointID != "" {
+		if lbStrategy == "round_robin" && lastSelectedEndpointKey != "" {
 			// Keep the previous endpoint as the cursor in discovery order, even
 			// after exclusion. Only select candidates that survived all routers.
 			unavailable := make(map[string]bool, len(endpoints))
 			for _, ep := range endpoints {
-				unavailable[ep.ID] = true
+				if ep != nil {
+					unavailable[endpointSelectionKey(ep)] = true
+				}
 			}
 			for _, ep := range filtered {
-				delete(unavailable, ep.ID)
+				if ep != nil {
+					delete(unavailable, endpointSelectionKey(ep))
+				}
 			}
-			nextEp := nextEndpointAfter(endpoints, unavailable, lastSelectedEndpointID)
+			nextEp := nextEndpointAfter(endpoints, unavailable, lastSelectedEndpointKey)
 			if nextEp == nil {
-				lastErr = core.ErrNoAvailableEndpoint
+				if gctx != nil && gctx.PinEndpointRequired && hasPhysicalCall && lastErr != nil {
+					break
+				}
+				lastErr = noEndpointError(gctx)
 				return lastErr
 			}
 			if nextEp.ProviderImpl != nil {
@@ -263,13 +294,16 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 			if gctx.FatalErr != nil {
 				return gctx.FatalErr
 			}
-			lastErr = core.ErrNoAvailableEndpoint
+			if gctx != nil && gctx.PinEndpointRequired && hasPhysicalCall && lastErr != nil {
+				break
+			}
+			lastErr = noEndpointError(gctx)
 			return lastErr
 		}
 
 		selectedEp := invoker.Endpoint()
 		if selectedEp != nil {
-			lastSelectedEndpointID = selectedEp.ID
+			lastSelectedEndpointKey = endpointSelectionKey(selectedEp)
 		}
 		observed, acquireErr := observer.begin(gctx, selectedEp)
 		if acquireErr != nil {
@@ -354,15 +388,23 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 		}
 
 		if rp.IsExcludeFailedEndpoint() {
-			excluded[gctx.SelectedEndpoint.ID] = true
+			if gctx.SelectedEndpoint != nil {
+				excluded[gctx.SelectedEndpoint.ID] = true
+			}
+			if gctx != nil && gctx.PinEndpointRequired && gctx.PinnedEndpointID != "" {
+				return err
+			}
 		}
 
 		if attempt+1 >= maxAttempts {
 			return err
 		}
 
-		if !hasRemainingEndpoint(endpoints, excluded) {
-			return core.ErrNoAvailableEndpoint
+		if !hasRemainingEndpointForRequest(gctx, endpoints, excluded) {
+			if gctx != nil && gctx.PinEndpointRequired && hasPhysicalCall {
+				return err
+			}
+			return noEndpointError(gctx)
 		}
 
 		policyType := "static"
@@ -387,6 +429,14 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 	}
 
 	return lastErr
+}
+
+func noEndpointError(gctx *core.GatewayContext) error {
+	if gctx != nil && gctx.PinEndpointRequired {
+		gctx.FatalErr = core.ErrFatalNoAvailableEndpoint
+		return gctx.FatalErr
+	}
+	return core.ErrNoAvailableEndpoint
 }
 
 func isExplicitlyNonRetryable(err error) bool {
@@ -418,6 +468,13 @@ func endpointIDs(endpoints []*core.Endpoint) []string {
 	return ids
 }
 
+func endpointSelectionKey(ep *core.Endpoint) string {
+	if ep == nil {
+		return ""
+	}
+	return ep.ID + "\x00" + core.HashUpstreamKey(ep.APIKey)
+}
+
 func hasRemainingEndpoint(endpoints []*core.Endpoint, excluded map[string]bool) bool {
 	for _, ep := range endpoints {
 		if !excluded[ep.ID] {
@@ -427,21 +484,48 @@ func hasRemainingEndpoint(endpoints []*core.Endpoint, excluded map[string]bool) 
 	return false
 }
 
-func nextEndpointAfter(endpoints []*core.Endpoint, excluded map[string]bool, previousID string) *core.Endpoint {
+func hasRemainingEndpointForRequest(gctx *core.GatewayContext, endpoints []*core.Endpoint, excluded map[string]bool) bool {
+	if gctx == nil || !gctx.PinEndpointRequired {
+		return hasRemainingEndpoint(endpoints, excluded)
+	}
+	for _, ep := range endpoints {
+		if ep == nil || excluded[ep.ID] {
+			continue
+		}
+		switch {
+		case gctx.PinnedEndpointID != "":
+			if ep.ID == gctx.PinnedEndpointID &&
+				(gctx.PinnedUpstreamKeyHash == "" || core.HashUpstreamKey(ep.APIKey) == gctx.PinnedUpstreamKeyHash) {
+				return true
+			}
+		case gctx.PinnedProviderCode != "":
+			pc := ep.ProviderCode
+			if pc == "" {
+				pc = ep.Provider
+			}
+			if pc == gctx.PinnedProviderCode && core.HashUpstreamKey(ep.APIKey) == gctx.PinnedUpstreamKeyHash {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func nextEndpointAfter(endpoints []*core.Endpoint, excluded map[string]bool, previousKey string) *core.Endpoint {
 	if len(endpoints) == 0 {
 		return nil
 	}
 
 	start := -1
 	for i, ep := range endpoints {
-		if ep.ID == previousID {
+		if endpointSelectionKey(ep) == previousKey {
 			start = i
 			break
 		}
 	}
 	for step := 1; step <= len(endpoints); step++ {
 		ep := endpoints[(start+step)%len(endpoints)]
-		if !excluded[ep.ID] {
+		if ep != nil && !excluded[endpointSelectionKey(ep)] {
 			return ep
 		}
 	}

@@ -28,7 +28,23 @@ func NewCreditsCheckFilter(checker CreditsChecker) *CreditsCheckFilter {
 func (f *CreditsCheckFilter) Name() string { return "credits_check" }
 func (f *CreditsCheckFilter) Order() int   { return 15 } // after ValidateFilter(13), before RateLimitFilter(20)
 
+func isInteractionsControlOp(gctx *core.GatewayContext) bool {
+	if gctx == nil || gctx.RequestType != core.RequestTypeGeminiInteractions {
+		return false
+	}
+	switch gctx.InteractionOp {
+	case core.InteractionOpGet, core.InteractionOpCancel, core.InteractionOpDelete:
+		return true
+	default:
+		return false
+	}
+}
+
 func (f *CreditsCheckFilter) OnRequest(gctx *core.GatewayContext) error {
+	if isInteractionsControlOp(gctx) {
+		return nil
+	}
+
 	// billing policy is required for all users
 	if gctx.Policy == nil || gctx.Policy.Billing == nil {
 		return &HTTPError{

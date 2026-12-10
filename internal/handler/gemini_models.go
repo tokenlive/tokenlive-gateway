@@ -40,9 +40,17 @@ func (h *LLMHandler) listGeminiModels(c *gin.Context, ids []string) {
 	models := make(map[string]geminiModel, len(ids))
 	for _, id := range ids {
 		for _, ep := range h.configManager.GetEndpoints(ctx, id) {
-			if ep.ProviderProtocol != string(core.ProtocolGemini) ||
-				!slices.Contains(ep.RequestTypes, string(core.RequestTypeGeminiGenerateContent)) {
+			hasGenerateContent := slices.Contains(ep.RequestTypes, string(core.RequestTypeGeminiGenerateContent))
+			hasInteractions := slices.Contains(ep.RequestTypes, string(core.RequestTypeGeminiInteractions))
+			if ep.ProviderProtocol != string(core.ProtocolGemini) || (!hasGenerateContent && !hasInteractions) {
 				continue
+			}
+			methods := make([]string, 0, 2)
+			if hasGenerateContent {
+				methods = append(methods, "generateContent")
+			}
+			if hasInteractions || hasGenerateContent {
+				methods = append(methods, "interactions")
 			}
 			model := geminiModel{
 				Name:                       "models/" + id,
@@ -50,7 +58,7 @@ func (h *LLMHandler) listGeminiModels(c *gin.Context, ids []string) {
 				DisplayName:                id,
 				InputTokenLimit:            ep.ContextLength,
 				OutputTokenLimit:           ep.MaxOutputTokens,
-				SupportedGenerationMethods: []string{"generateContent"},
+				SupportedGenerationMethods: methods,
 			}
 			models[id] = model
 			for _, alias := range h.modelAliases(ctx, id) {

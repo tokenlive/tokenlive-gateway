@@ -19,6 +19,9 @@ func (c *GatewayContext) MergeUsage(update usage.Tokens) {
 
 // ObserveUsage merges provider fields before normalizing them.
 func (c *GatewayContext) ObserveUsage(update usage.Observation) {
+	if !update.IsZero() {
+		c.UsageObserved = true
+	}
 	tokens := c.Usage()
 	tokens.Observe(update)
 	c.setUsage(tokens)

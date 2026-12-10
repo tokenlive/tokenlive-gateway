@@ -48,6 +48,34 @@ func (m *mockCostStore) UpdateEMA(ctx context.Context, key string, actual int64,
 	return 0, nil
 }
 
+func (m *mockCostStore) SaveInteractionBinding(ctx context.Context, binding *core.InteractionBinding, ttl time.Duration) error {
+	if m.StateStore != nil {
+		return m.StateStore.SaveInteractionBinding(ctx, binding, ttl)
+	}
+	return nil
+}
+
+func (m *mockCostStore) GetInteractionBinding(ctx context.Context, interactionID string) (*core.InteractionBinding, error) {
+	if m.StateStore != nil {
+		return m.StateStore.GetInteractionBinding(ctx, interactionID)
+	}
+	return nil, nil
+}
+
+func (m *mockCostStore) DeleteInteractionBinding(ctx context.Context, interactionID string) error {
+	if m.StateStore != nil {
+		return m.StateStore.DeleteInteractionBinding(ctx, interactionID)
+	}
+	return nil
+}
+
+func (m *mockCostStore) ClaimInteractionUsageSettlement(ctx context.Context, interactionID string, ttl time.Duration) (bool, error) {
+	if m.StateStore != nil {
+		return m.StateStore.ClaimInteractionUsageSettlement(ctx, interactionID, ttl)
+	}
+	return false, nil
+}
+
 func TestCostLimitExecutor_Execute(t *testing.T) {
 	lp := &policy.LimitPolicy{
 		Name: "cost-limit-policy",
