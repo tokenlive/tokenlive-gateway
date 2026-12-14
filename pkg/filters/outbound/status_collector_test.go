@@ -194,11 +194,22 @@ func TestStatusCollectorFilter_OnResponse(t *testing.T) {
 		if val := getVal(provAKey); val != "1" {
 			t.Errorf("expected provider-a fail count to be 1, got %q", val)
 		}
+		dailyProvAKey := fmt.Sprintf("aigw:status:daily:provider:provider-a:%s:f", dateStr)
+		if val := getVal(dailyProvAKey); val != "1" {
+			t.Errorf("expected daily provider-a fail count to be 1, got %q", val)
+		}
+		if ttl := mr.TTL(dailyProvAKey); ttl <= 24*time.Hour || ttl > 48*time.Hour {
+			t.Errorf("expected daily provider-a TTL in (24h, 48h], got %v", ttl)
+		}
 
 		// 校验 Provider B (Success)
 		provBKey := fmt.Sprintf("aigw:status:provider:provider-b:%d:s", minute)
 		if val := getVal(provBKey); val != "1" {
 			t.Errorf("expected provider-b success count to be 1, got %q", val)
+		}
+		dailyProvBKey := fmt.Sprintf("aigw:status:daily:provider:provider-b:%s:s", dateStr)
+		if val := getVal(dailyProvBKey); val != "1" {
+			t.Errorf("expected daily provider-b success count to be 1, got %q", val)
 		}
 
 		// 校验自然日统计项

@@ -286,7 +286,8 @@ func (f *StatusCollectorFilter) OnResponse(gctx *core.GatewayContext) error {
 	f.wg.Add(1) // The admitted response keeps Wait nonzero until this child is registered.
 	go func() {
 		defer f.wg.Done()
-		minute := time.Now().Unix() / 60
+		now := time.Now()
+		minute := now.Unix() / 60
 		var statusKey string
 		var globalKey string
 		if !hasErr {
@@ -297,7 +298,7 @@ func (f *StatusCollectorFilter) OnResponse(gctx *core.GatewayContext) error {
 			globalKey = fmt.Sprintf("aigw:status:global:%d:f", minute)
 		}
 
-		dateStr := time.Now().Format("2006-01-02")
+		dateStr := now.Format("2006-01-02")
 		dailyReqKey := fmt.Sprintf("aigw:status:daily:req:%s", dateStr)
 		dailyInputKey := fmt.Sprintf("aigw:status:daily:input_tokens:%s", dateStr)
 		dailyOutputKey := fmt.Sprintf("aigw:status:daily:output_tokens:%s", dateStr)
@@ -342,16 +343,19 @@ func (f *StatusCollectorFilter) OnResponse(gctx *core.GatewayContext) error {
 			pipe.Expire(bgCtx, epKey, 2*time.Hour)
 		}
 
-		// 1.3 provider attempt stats
+		// 1.3 provider attempt stats (2h minute window + 48h daily cumulative)
 		for _, att := range provAttempts {
-			var provKey string
+			metric := "f"
 			if att.success {
-				provKey = fmt.Sprintf("aigw:status:provider:%s:%d:s", att.provider, minute)
-			} else {
-				provKey = fmt.Sprintf("aigw:status:provider:%s:%d:f", att.provider, minute)
+				metric = "s"
 			}
+			provKey := fmt.Sprintf("aigw:status:provider:%s:%d:%s", att.provider, minute, metric)
 			pipe.Incr(bgCtx, provKey)
 			pipe.Expire(bgCtx, provKey, 2*time.Hour)
+
+			dailyProvKey := fmt.Sprintf("aigw:status:daily:provider:%s:%s:%s", att.provider, dateStr, metric)
+			pipe.Incr(bgCtx, dailyProvKey)
+			pipe.Expire(bgCtx, dailyProvKey, 48*time.Hour)
 		}
 
 		if perf.EndpointID != "" {
