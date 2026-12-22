@@ -22,6 +22,8 @@ type modelOwner interface {
 	OwnerOf(ctx context.Context, model string) string
 	ModelCapacityOf(ctx context.Context, model string) (int64, int64)
 	AllKnownModels() map[string]bool
+	AllListableModels(ctx context.Context) map[string]bool
+	IsModelListable(ctx context.Context, model string) bool
 	GetEndpoints(ctx context.Context, model string) []config.ResolvedEndpoint
 }
 
@@ -126,19 +128,28 @@ func (h *LLMHandler) ListModels(c *gin.Context) {
 		return
 	}
 
+	ctx := c.Request.Context()
 	var ids []string
 	if tenant != "" {
 		// ToB 租户场景：返回租户白名单授权模型
-		ids, _ = h.modelService.ListTenantModels(c.Request.Context(), tenant)
+		ids, _ = h.modelService.ListTenantModels(ctx, tenant)
 	}
 
-	// ToC 或不限模型的租户可以查看网关中所有已知模型。
+	// ToC 或不限模型的租户可以查看网关中所有可列举模型（排除 0-EP 普通模型）。
 	if tenant == "" || (len(ids) == 1 && ids[0] == "*") {
-		known := h.configManager.AllKnownModels()
-		ids = make([]string, 0, len(known))
-		for k := range known {
+		listable := h.configManager.AllListableModels(ctx)
+		ids = make([]string, 0, len(listable))
+		for k := range listable {
 			ids = append(ids, k)
 		}
+	} else {
+		filtered := make([]string, 0, len(ids))
+		for _, id := range ids {
+			if h.configManager.IsModelListable(ctx, id) {
+				filtered = append(filtered, id)
+			}
+		}
+		ids = filtered
 	}
 
 	if isGeminiModelList(c) {
@@ -146,7 +157,6 @@ func (h *LLMHandler) ListModels(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
 	data := make([]gin.H, 0, len(ids))
 
 	for _, id := range ids {

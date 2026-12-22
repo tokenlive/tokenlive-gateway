@@ -16,7 +16,9 @@ import (
 	"github.com/tokenlive/tokenlive-gateway/pkg/log"
 	"github.com/tokenlive/tokenlive-gateway/pkg/store"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -149,10 +151,11 @@ type modelCap struct {
 }
 
 type stubModelOwner struct {
-	owners      map[string]string
-	capacities  map[string]modelCap
-	knownModels map[string]bool
-	endpoints   map[string][]config.ResolvedEndpoint
+	owners         map[string]string
+	capacities     map[string]modelCap
+	knownModels    map[string]bool
+	listableModels map[string]bool
+	endpoints      map[string][]config.ResolvedEndpoint
 }
 
 func (s stubModelOwner) OwnerOf(ctx context.Context, model string) string {
@@ -173,6 +176,23 @@ func (s stubModelOwner) AllKnownModels() map[string]bool {
 		return map[string]bool{}
 	}
 	return s.knownModels
+}
+
+func (s stubModelOwner) AllListableModels(_ context.Context) map[string]bool {
+	if s.listableModels != nil {
+		return s.listableModels
+	}
+	return s.AllKnownModels()
+}
+
+func (s stubModelOwner) IsModelListable(_ context.Context, model string) bool {
+	if s.listableModels != nil {
+		return s.listableModels[model]
+	}
+	if s.endpoints != nil {
+		return len(s.endpoints[model]) > 0
+	}
+	return true
 }
 
 func (s stubModelOwner) GetEndpoints(_ context.Context, model string) []config.ResolvedEndpoint {
@@ -507,4 +527,125 @@ func TestListGeminiModels_IncludesGeminiInteractionsOnly(t *testing.T) {
 	assert.Equal(t, []string{"generateContent", "interactions"}, byID["gemini-both"])
 
 	assert.NotContains(t, byID, "gpt-4")
+}
+
+func TestListModels_HidesEndpointFreeOrdinaryModelsWithRealConfigManager(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	// Redis empty list for an enabled ordinary model.
+	require.NoError(t, mr.Set("aigw:config:endpoints:redis-empty", "[]"))
+	mr.HSet("aigw:config:model_versions", "redis-empty", "1")
+
+	// YAML/HTTP config containing an endpoint-backed model, a 0-EP ordinary model, and a smart model.
+	gwCfg := &config.GatewayConfig{
+		Models: map[string]config.ModelConfig{
+			"with-ep": {
+				RequestTypes: []string{"chat_completion"},
+				Endpoints: []config.EndpointConfig{
+					{Provider: "openai", URL: "https://api.example.invalid/v1", RealModel: "with-ep"},
+				},
+			},
+			"yaml-empty": {
+				RequestTypes: []string{"chat_completion"},
+				Endpoints:    []config.EndpointConfig{},
+			},
+			"smart-model": {
+				ModelType:    "smart",
+				RequestTypes: []string{"chat_completion"},
+				SmartRouting: &core.SmartRoutingConfig{
+					Version:    1,
+					JudgeModel: "with-ep",
+					Ranges: []core.SmartRoutingRange{
+						{Min: 0, Max: 50, Model: "with-ep"},
+						{Min: 50, Max: 100, Model: "yaml-empty"},
+					},
+				},
+			},
+		},
+		Providers: map[string]config.ProviderConfig{
+			"openai": {Protocol: "openai", APIKey: "sk-test"},
+		},
+		Aliases: map[string]string{
+			"yaml-empty-alias":  "yaml-empty",
+			"redis-empty-alias": "redis-empty",
+		},
+	}
+
+	redisSrc := config.NewRedisConfigSource(rdb, 0, zap.NewNop())
+	cfgMgr := config.NewConfigManager(gwCfg, redisSrc, zap.NewNop())
+	aliasSvc := service.NewAliasService(rdb, &log.Logger{Logger: zap.NewNop()}, cfgMgr)
+	require.NoError(t, mr.Set("aigw:config:alias:yaml-empty-alias", "yaml-empty"))
+	_, err := mr.SAdd("aigw:config:model_aliases:yaml-empty", "yaml-empty-alias")
+	require.NoError(t, err)
+	require.NoError(t, mr.Set("aigw:config:alias:redis-empty-alias", "redis-empty"))
+	_, err = mr.SAdd("aigw:config:model_aliases:redis-empty", "redis-empty-alias")
+	require.NoError(t, err)
+
+	// Double-check ConfigManager keeps them known (for validation/normalization) but non-listable.
+	assert.True(t, cfgMgr.HasModel(ctx, "yaml-empty"))
+	assert.True(t, cfgMgr.HasModel(ctx, "redis-empty"))
+	assert.False(t, cfgMgr.IsModelListable(ctx, "yaml-empty"))
+	assert.False(t, cfgMgr.IsModelListable(ctx, "redis-empty"))
+	assert.True(t, cfgMgr.IsModelListable(ctx, "with-ep"))
+	assert.True(t, cfgMgr.IsModelListable(ctx, "smart-model"))
+
+	cases := []struct {
+		name         string
+		tenant       string
+		tenantModels []string
+		wantIDs      []string
+	}{
+		{
+			name:    "ToC",
+			tenant:  "",
+			wantIDs: []string{"with-ep", "smart-model"},
+		},
+		{
+			name:         "ToB_wildcard",
+			tenant:       "t-wild",
+			tenantModels: []string{"*"},
+			wantIDs:      []string{"with-ep", "smart-model"},
+		},
+		{
+			name:         "ToB_explicit_whitelist",
+			tenant:       "t-allow",
+			tenantModels: []string{"with-ep", "smart-model", "yaml-empty", "redis-empty"},
+			wantIDs:      []string{"with-ep", "smart-model"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := handler.NewLLMHandlerWithDeps(stubModelLister{models: tc.tenantModels}, cfgMgr, aliasSvc)
+			r := gin.New()
+			r.GET("/v1/models", func(c *gin.Context) {
+				if tc.tenant != "" {
+					c.Set("tenant", tc.tenant)
+				}
+				c.Set("user_id", "u1")
+				h.ListModels(c)
+			})
+			req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var resp struct {
+				Data []struct {
+					ID string `json:"id"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			gotIDs := make([]string, 0, len(resp.Data))
+			for _, item := range resp.Data {
+				gotIDs = append(gotIDs, item.ID)
+			}
+			assert.ElementsMatch(t, tc.wantIDs, gotIDs)
+		})
+	}
 }

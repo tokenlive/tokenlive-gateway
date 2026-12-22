@@ -17,6 +17,19 @@ func (m *mockDynamicEndpointProvider) GetEndpoints(ctx context.Context, model st
 	return m.endpoints[model]
 }
 
+type mockAuthoritativeDynamicProvider struct {
+	endpoints map[string][]DynamicEndpoint
+	known     map[string]bool
+}
+
+func (m *mockAuthoritativeDynamicProvider) GetEndpoints(ctx context.Context, model string) []DynamicEndpoint {
+	return m.endpoints[model]
+}
+
+func (m *mockAuthoritativeDynamicProvider) HasModel(ctx context.Context, model string) bool {
+	return m.known[model]
+}
+
 func TestStaticDiscovery_UpdateHealthAll(t *testing.T) {
 	sd := NewStaticDiscovery()
 	sd.RegisterService("gpt-4", []*Endpoint{
@@ -145,4 +158,35 @@ func TestCompositeDiscovery_PriorityFallback(t *testing.T) {
 	// Case 3: 都没有配置。报错！
 	_, err = composite.List(context.Background(), "unknown-model")
 	assert.Error(t, err)
+}
+
+func TestDynamicAndCompositeDiscovery_AuthoritativeEmptyModelShortCircuits(t *testing.T) {
+	staticDisc := NewStaticDiscovery()
+	staticDisc.RegisterService("GLM-5.4", []*Endpoint{
+		{ID: "stale-static-ep", Provider: "openai", Model: "GLM-5.4"},
+	})
+
+	dp := &mockAuthoritativeDynamicProvider{
+		endpoints: map[string][]DynamicEndpoint{},
+		known:     map[string]bool{"GLM-5.4": true},
+	}
+	dynamicDisc := NewDynamicDiscovery()
+	dynamicDisc.SetDynamicProvider(dp)
+
+	eps, err := dynamicDisc.List(context.Background(), "GLM-5.4")
+	assert.Nil(t, eps)
+	assert.ErrorIs(t, err, ErrNoAvailableEndpoint)
+	assert.Contains(t, err.Error(), "no available endpoint for model: GLM-5.4")
+
+	composite := NewCompositeDiscovery([]Discovery{dynamicDisc, staticDisc})
+	eps, err = composite.List(context.Background(), "GLM-5.4")
+	assert.Nil(t, eps)
+	assert.ErrorIs(t, err, ErrNoAvailableEndpoint, "authoritative empty dynamic model must short-circuit instead of resurrecting static endpoints")
+
+	// Non-authoritative unknown model still falls back to static discovery.
+	staticDisc.RegisterService("static-only", []*Endpoint{{ID: "static-1", Provider: "openai", Model: "static-only"}})
+	eps, err = composite.List(context.Background(), "static-only")
+	assert.NoError(t, err)
+	assert.Len(t, eps, 1)
+	assert.Equal(t, "static-1", eps[0].ID)
 }

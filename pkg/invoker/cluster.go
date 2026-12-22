@@ -148,6 +148,13 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 		// Discovery
 		endpoints, err := ci.discovery.List(gctx.Ctx, gctx.Model)
 		if err != nil {
+			if errors.Is(err, core.ErrNoAvailableEndpoint) {
+				if gctx != nil && gctx.PinEndpointRequired && hasPhysicalCall && lastErr != nil {
+					break
+				}
+				lastErr = noEndpointError(gctx)
+				return lastErr
+			}
 			gctx.Logger(ci.logger).Error("discovery failed", zap.Error(err))
 			lastErr = err
 			return lastErr
@@ -435,6 +442,9 @@ func noEndpointError(gctx *core.GatewayContext) error {
 	if gctx != nil && gctx.PinEndpointRequired {
 		gctx.FatalErr = core.ErrFatalNoAvailableEndpoint
 		return gctx.FatalErr
+	}
+	if gctx != nil && gctx.Model != "" {
+		return fmt.Errorf("%w for model: %s", core.ErrNoAvailableEndpoint, gctx.Model)
 	}
 	return core.ErrNoAvailableEndpoint
 }

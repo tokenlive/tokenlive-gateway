@@ -219,3 +219,55 @@ func TestConfigManager_OwnerOf_MultiEndpoint_TakesFirst(t *testing.T) {
 	owner := mgr.OwnerOf(context.Background(), "shared-model")
 	assert.Equal(t, "first-provider", owner)
 }
+
+func TestConfigManager_EmptyRedisEndpointsAuthoritativeAndListable(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+
+	ctx := context.Background()
+	require.NoError(t, rdb.Set(ctx, "aigw:config:endpoints:gpt-4", "[]", 0).Err())
+	require.NoError(t, rdb.HSet(ctx, "aigw:config:model_versions", "gpt-4", 1).Err())
+
+	yamlCfg := smartConfigFixture()
+	yamlCfg.Models["gpt-4"] = ModelConfig{
+		RequestTypes: []string{"chat_completion"},
+		Endpoints: []EndpointConfig{
+			{Provider: "openai", URL: "https://api.openai.com/v1", Priority: 1},
+		},
+	}
+	yamlCfg.Providers = map[string]ProviderConfig{
+		"openai": {Protocol: "openai", APIKey: "sk-yaml"},
+	}
+
+	redisSrc := NewRedisConfigSource(rdb, 0, zap.NewNop())
+	mgr := NewConfigManager(yamlCfg, redisSrc, zap.NewNop())
+
+	// Redis "[]" is authoritative: known for validation/normalization, but zero endpoints and not listable.
+	assert.True(t, mgr.HasModel(ctx, "gpt-4"))
+	eps := mgr.GetEndpoints(ctx, "gpt-4")
+	assert.NotNil(t, eps)
+	assert.Empty(t, eps, "Redis empty endpoint list must not fall back to stale YAML endpoints")
+	assert.False(t, mgr.IsModelListable(ctx, "gpt-4"))
+	assert.True(t, mgr.AllKnownModels()["gpt-4"])
+	assert.False(t, mgr.AllListableModels(ctx)["gpt-4"])
+
+	normalized, ok := mgr.NormalizeModelCode("GPT-4")
+	assert.True(t, ok)
+	assert.Equal(t, "gpt-4", normalized)
+
+	// Smart model has no direct endpoints but remains listable.
+	assert.True(t, mgr.IsModelListable(ctx, "smart"))
+	assert.True(t, mgr.AllListableModels(ctx)["smart"])
+
+	// Deleted/disabled model is neither known nor listable.
+	assert.False(t, mgr.HasModel(ctx, "disabled-model"))
+	assert.False(t, mgr.IsModelListable(ctx, "disabled-model"))
+	assert.False(t, mgr.AllListableModels(ctx)["disabled-model"])
+
+	// Removing Redis key and version removes the model from known/listable? Here YAML still defines gpt-4.
+	require.NoError(t, rdb.Del(ctx, "aigw:config:endpoints:gpt-4").Err())
+	require.NoError(t, rdb.HDel(ctx, "aigw:config:model_versions", "gpt-4").Err())
+	redisSrc.ClearCache()
+	assert.Len(t, mgr.GetEndpoints(ctx, "gpt-4"), 1, "redis miss should fall back to YAML")
+}

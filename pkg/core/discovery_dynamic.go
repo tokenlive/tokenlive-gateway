@@ -36,6 +36,12 @@ type DynamicEndpointProvider interface {
 	GetEndpoints(ctx context.Context, model string) []DynamicEndpoint
 }
 
+// DynamicModelAuthoritativeProvider optionally reports whether a model is
+// authoritatively known to the dynamic config source even with zero endpoints.
+type DynamicModelAuthoritativeProvider interface {
+	HasModel(ctx context.Context, model string) bool
+}
+
 // DynamicDiscovery fetches endpoint info from a dynamic data source and wraps it as Endpoint instances.
 type DynamicDiscovery struct {
 	provider DynamicEndpointProvider
@@ -59,6 +65,9 @@ func (d *DynamicDiscovery) List(ctx context.Context, model string) ([]*Endpoint,
 
 	endpoints := d.provider.GetEndpoints(ctx, model)
 	if len(endpoints) == 0 {
+		if auth, ok := d.provider.(DynamicModelAuthoritativeProvider); ok && auth.HasModel(ctx, model) {
+			return nil, fmt.Errorf("%w for model: %s", ErrNoAvailableEndpoint, model)
+		}
 		return nil, fmt.Errorf("no dynamic provider configured for model: %s", model)
 	}
 

@@ -271,7 +271,7 @@ func (r *SmartRouter) newChild(parent *core.GatewayContext, model string, body [
 		}
 	}
 	endpoints, err := r.discovery.List(parent.Ctx, model)
-	if err != nil {
+	if err != nil || len(endpoints) == 0 {
 		if req.StrictCapabilities && !core.CanFallbackModel(&core.GatewayContext{Policy: p}, core.ErrNoAvailableEndpoint) {
 			return nil, "affinity_no_degrade", core.ErrFatalNoAvailableEndpoint
 		}

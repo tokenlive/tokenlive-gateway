@@ -130,7 +130,7 @@ func (m *ConfigManager) GetEndpoints(ctx context.Context, modelCode string) []Re
 		return nil
 	}
 	if m.redisSrc != nil {
-		if endpoints, ok := m.redisSrc.GetEndpoints(ctx, modelCode); ok && len(endpoints) > 0 {
+		if endpoints, ok := m.redisSrc.GetEndpoints(ctx, modelCode); ok {
 			return endpoints
 		}
 		m.redisSrc.mu.RLock()
@@ -165,6 +165,31 @@ func (m *ConfigManager) AllKnownModels() map[string]bool {
 	}
 
 	return known
+}
+
+// IsModelListable reports whether a model should appear in /v1/models or /v1beta/models.
+// Smart/composite models are always listable; ordinary models require at least one endpoint.
+func (m *ConfigManager) IsModelListable(ctx context.Context, model string) bool {
+	smart, err := m.GetSmartRouting(ctx, model)
+	if err != nil {
+		return false
+	}
+	if smart != nil {
+		return true
+	}
+	return len(m.GetEndpoints(ctx, model)) > 0
+}
+
+// AllListableModels returns known models filtered by IsModelListable.
+func (m *ConfigManager) AllListableModels(ctx context.Context) map[string]bool {
+	known := m.AllKnownModels()
+	listable := make(map[string]bool, len(known))
+	for name := range known {
+		if m.IsModelListable(ctx, name) {
+			listable[name] = true
+		}
+	}
+	return listable
 }
 
 // OwnerOf returns the owning provider name for a model, or "" if none.

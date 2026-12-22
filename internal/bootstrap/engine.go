@@ -700,6 +700,10 @@ type dynamicEndpointAdapter struct {
 	mgr *config.ConfigManager
 }
 
+func (a *dynamicEndpointAdapter) HasModel(ctx context.Context, model string) bool {
+	return a.mgr != nil && a.mgr.HasModel(ctx, model)
+}
+
 func (a *dynamicEndpointAdapter) GetEndpoints(ctx context.Context, model string) []core.DynamicEndpoint {
 	eps := a.mgr.GetEndpoints(ctx, model)
 	res := make([]core.DynamicEndpoint, len(eps))

@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"go.uber.org/zap"
@@ -31,6 +32,9 @@ func (c *CompositeDiscovery) List(ctx context.Context, model string) ([]*Endpoin
 			return endpoints, nil
 		}
 		if err != nil {
+			if errors.Is(err, ErrNoAvailableEndpoint) {
+				return nil, err
+			}
 			if zl := ctx.Value("zapLogger"); zl != nil {
 				if logger, ok := zl.(*zap.Logger); ok {
 					logger.Warn("discovery failed in composite chain",
@@ -46,7 +50,7 @@ func (c *CompositeDiscovery) List(ctx context.Context, model string) ([]*Endpoin
 	if lastErr != nil {
 		return nil, lastErr
 	}
-	return nil, fmt.Errorf("no endpoints found for model: %s", model)
+	return nil, fmt.Errorf("%w for model: %s", ErrNoAvailableEndpoint, model)
 }
 
 // Watch watches the first discovery that yields instances or a non-empty result.

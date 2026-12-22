@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -280,10 +281,17 @@ func (e *Engine) selectEndpointAndConnect(gctx *GatewayContext, pipe *Pipeline) 
 		endpoints, err := e.discovery.List(gctx.Ctx, gctx.Model)
 		if err != nil {
 			lastErr = err
+			if errors.Is(err, ErrNoAvailableEndpoint) {
+				break
+			}
 			continue
 		}
 		if len(endpoints) == 0 {
-			lastErr = fmt.Errorf("no available endpoint")
+			if gctx.Model != "" {
+				lastErr = fmt.Errorf("%w for model: %s", ErrNoAvailableEndpoint, gctx.Model)
+			} else {
+				lastErr = ErrNoAvailableEndpoint
+			}
 			continue
 		}
 
