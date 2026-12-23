@@ -731,6 +731,7 @@ func (a *dynamicEndpointAdapter) GetEndpoints(ctx context.Context, model string)
 			Abilities:          append([]string(nil), ep.Abilities...),
 
 			DialectImplementations: append([]string(nil), ep.DialectImplementations...),
+			DialectConfigs:         config.CloneDialectConfigs(ep.DialectConfigs),
 		}
 	}
 	return res

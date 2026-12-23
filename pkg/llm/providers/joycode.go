@@ -235,6 +235,7 @@ func (p *JoyCodeProvider) invokeAnthropicResponses(gctx *core.GatewayContext, mo
 }
 
 func (p *JoyCodeProvider) callAnthropic(gctx *core.GatewayContext, body []byte, streamMode upstream.StreamDisposition) (*http.Response, error) {
+	body, promptApplied := applyPromptOverride(gctx.SelectedEndpoint, dialectProtocolAnthropic, body)
 	var endpoint string
 	if strings.HasPrefix(p.baseURL, "https://") {
 		var err error
@@ -246,11 +247,12 @@ func (p *JoyCodeProvider) callAnthropic(gctx *core.GatewayContext, body []byte, 
 		endpoint = p.baseURL + "/api/saas/anthropic/v1/messages"
 	}
 	return upstream.Call(gctx, upstream.Request{
-		Client: p.client,
-		URL:    endpoint,
-		Body:   body,
-		Header: joyCodeAuthHeaders(gctx, p.getEffectiveAPIKey(gctx), true),
-		Stream: streamMode,
+		Client:                  p.client,
+		URL:                     endpoint,
+		Body:                    body,
+		Header:                  joyCodeAuthHeaders(gctx, p.getEffectiveAPIKey(gctx), true),
+		Stream:                  streamMode,
+		OmitRequestBodyFromLogs: promptApplied,
 	})
 }
 
@@ -449,6 +451,12 @@ func (p *JoyCodeProvider) doOpenAIRequest(gctx *core.GatewayContext, functionID 
 			return err
 		}
 	}
+	promptApplied := false
+	if functionID == "chat_completions" {
+		body, promptApplied = applyPromptOverride(gctx.SelectedEndpoint, dialectProtocolOpenAIChat, body)
+	} else if functionID == "responses_completions" {
+		body, promptApplied = applyPromptOverride(gctx.SelectedEndpoint, dialectProtocolOpenAIResponses, body)
+	}
 	var endpoint string
 	if strings.HasPrefix(p.baseURL, "https://") {
 		var err error
@@ -472,7 +480,7 @@ func (p *JoyCodeProvider) doOpenAIRequest(gctx *core.GatewayContext, functionID 
 		Header: joyCodeAuthHeaders(gctx, p.getEffectiveAPIKey(gctx), false),
 		Stream: upstream.Consume,
 
-		OmitRequestBodyFromLogs: hasDialect,
+		OmitRequestBodyFromLogs: hasDialect || promptApplied,
 	})
 	if err != nil {
 		return err

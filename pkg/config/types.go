@@ -28,7 +28,8 @@ type ProviderConfig struct {
 
 // EndpointConfig is under a model and references a provider.
 type EndpointConfig struct {
-	DialectImplementations []string `mapstructure:"dialect_implementations" yaml:"dialect_implementations,omitempty" json:"dialect_implementations,omitempty"`
+	DialectImplementations []string                   `mapstructure:"dialect_implementations" yaml:"dialect_implementations,omitempty" json:"dialect_implementations,omitempty"`
+	DialectConfigs         map[string]json.RawMessage `mapstructure:"dialect_configs" yaml:"dialect_configs,omitempty" json:"dialect_configs,omitempty"`
 
 	ID              string            `mapstructure:"id" yaml:"id" json:"id,omitempty"`                         // Optional unique endpoint ID
 	Code            string            `mapstructure:"code" yaml:"code" json:"code,omitempty"`                   // Optional business code
@@ -85,7 +86,26 @@ type ResolvedEndpoint struct {
 	CachedPrice        *float64          `json:"cached_price,omitempty"`
 	CacheCreationPrice *float64          `json:"cache_creation_price,omitempty"`
 
-	DialectImplementations []string `mapstructure:"dialect_implementations" yaml:"dialect_implementations,omitempty" json:"dialect_implementations,omitempty"`
+	DialectImplementations []string                   `mapstructure:"dialect_implementations" yaml:"dialect_implementations,omitempty" json:"dialect_implementations,omitempty"`
+	DialectConfigs         map[string]json.RawMessage `mapstructure:"dialect_configs" yaml:"dialect_configs,omitempty" json:"dialect_configs,omitempty"`
+}
+
+// CloneDialectConfigs returns a deep copy of dialect configuration JSON payloads.
+func CloneDialectConfigs(src map[string]json.RawMessage) map[string]json.RawMessage {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]json.RawMessage, len(src))
+	for k, v := range src {
+		if v == nil {
+			dst[k] = nil
+			continue
+		}
+		dup := make(json.RawMessage, len(v))
+		copy(dup, v)
+		dst[k] = dup
+	}
+	return dst
 }
 
 // UnmarshalJSON accepts Admin/Redis endpoint ID/code field aliases.

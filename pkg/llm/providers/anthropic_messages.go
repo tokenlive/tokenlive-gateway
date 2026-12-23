@@ -53,12 +53,14 @@ func (i *anthropicMessagesInvoker) Invoke(gctx *core.GatewayContext, p core.Prov
 	}
 	h.Set("anthropic-version", version)
 
+	body, promptApplied := applyPromptOverride(gctx.SelectedEndpoint, dialectProtocolAnthropic, gctx.RawBody)
 	resp, err := upstream.Call(gctx, upstream.Request{
-		Client: ap.client,
-		URL:    endpoint,
-		Body:   gctx.RawBody,
-		Header: h,
-		Stream: upstream.Consume,
+		Client:                  ap.client,
+		URL:                     endpoint,
+		Body:                    body,
+		Header:                  h,
+		Stream:                  upstream.Consume,
+		OmitRequestBodyFromLogs: promptApplied,
 	})
 	if err != nil {
 		return err

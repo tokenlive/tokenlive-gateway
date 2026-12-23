@@ -99,6 +99,7 @@ func (p *OpenAIProvider) Invoke(gctx *core.GatewayContext) error {
 // and selects Consume or Handoff.
 func (p *OpenAIProvider) doRequest(gctx *core.GatewayContext, endpoint string, body []byte) error {
 	isChat := strings.HasSuffix(endpoint, "/chat/completions")
+	isResponses := strings.HasSuffix(endpoint, "/responses")
 	hasDialect := isChat && hasChatDialects(gctx.SelectedEndpoint)
 	if hasDialect {
 		var err error
@@ -106,6 +107,12 @@ func (p *OpenAIProvider) doRequest(gctx *core.GatewayContext, endpoint string, b
 		if err != nil {
 			return err
 		}
+	}
+	promptApplied := false
+	if isChat {
+		body, promptApplied = applyPromptOverride(gctx.SelectedEndpoint, dialectProtocolOpenAIChat, body)
+	} else if isResponses {
+		body, promptApplied = applyPromptOverride(gctx.SelectedEndpoint, dialectProtocolOpenAIResponses, body)
 	}
 	if gctx.IsStream {
 		// To prevent third-party OpenAI-compatible endpoints (e.g. Volcano Engine) from erroring with InvalidParameter,
@@ -138,7 +145,7 @@ func (p *OpenAIProvider) doRequest(gctx *core.GatewayContext, endpoint string, b
 		Header: h,
 		Stream: streamMode,
 
-		OmitRequestBodyFromLogs: hasDialect,
+		OmitRequestBodyFromLogs: hasDialect || promptApplied,
 	})
 	if err != nil {
 		return err

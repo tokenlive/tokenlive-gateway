@@ -67,6 +67,7 @@ func cloneGatewayConfig(cfg *GatewayConfig) *GatewayConfig {
 			model.Endpoints[i].Headers = cloneStringMap(model.Endpoints[i].Headers)
 			model.Endpoints[i].Metadata = cloneStringMap(model.Endpoints[i].Metadata)
 			model.Endpoints[i].DialectImplementations = append([]string(nil), model.Endpoints[i].DialectImplementations...)
+			model.Endpoints[i].DialectConfigs = CloneDialectConfigs(model.Endpoints[i].DialectConfigs)
 		}
 		result.Models[name] = model
 	}

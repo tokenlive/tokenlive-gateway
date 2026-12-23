@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 )
 
@@ -29,6 +30,7 @@ type DynamicEndpoint struct {
 	CacheCreationPrice *float64
 
 	DialectImplementations []string
+	DialectConfigs         map[string]json.RawMessage
 }
 
 // DynamicEndpointProvider is the interface for dynamic endpoint providers.
@@ -110,11 +112,29 @@ func (d *DynamicDiscovery) List(ctx context.Context, model string) ([]*Endpoint,
 			RequestTypes:       apis,
 
 			DialectImplementations: append([]string(nil), de.DialectImplementations...),
+			DialectConfigs:         cloneDialectConfigs(de.DialectConfigs),
 		}
 		result = append(result, ep)
 	}
 
 	return result, nil
+}
+
+func cloneDialectConfigs(src map[string]json.RawMessage) map[string]json.RawMessage {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]json.RawMessage, len(src))
+	for k, v := range src {
+		if v == nil {
+			dst[k] = nil
+			continue
+		}
+		dup := make(json.RawMessage, len(v))
+		copy(dup, v)
+		dst[k] = dup
+	}
+	return dst
 }
 
 // Watch implements core.Discovery.

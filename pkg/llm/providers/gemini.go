@@ -118,12 +118,15 @@ func (p *GeminiProvider) doGenerateContent(gctx *core.GatewayContext) error {
 	h.Set("Content-Type", "application/json")
 	h.Set("x-goog-api-key", p.apiKey)
 
+	body := geminiRequestBody(gctx.RawBody)
+	body, promptApplied := applyPromptOverride(gctx.SelectedEndpoint, dialectProtocolGemini, body)
 	resp, err := upstream.Call(gctx, upstream.Request{
-		Client: p.client,
-		URL:    p.generateContentURL(model, gctx.IsStream),
-		Body:   geminiRequestBody(gctx.RawBody),
-		Header: h,
-		Stream: upstream.Consume,
+		Client:                  p.client,
+		URL:                     p.generateContentURL(model, gctx.IsStream),
+		Body:                    body,
+		Header:                  h,
+		Stream:                  upstream.Consume,
+		OmitRequestBodyFromLogs: promptApplied,
 	})
 	if err != nil {
 		return err
@@ -185,13 +188,18 @@ func (p *GeminiProvider) doInteractions(gctx *core.GatewayContext) error {
 		return err
 	}
 
+	promptApplied := false
+	if gctx.InteractionOp == core.InteractionOpCreate {
+		body, promptApplied = applyPromptOverride(gctx.SelectedEndpoint, dialectProtocolGeminiInteractions, body)
+	}
 	resp, err := upstream.Call(gctx, upstream.Request{
-		Client: p.client,
-		Method: method,
-		URL:    targetURL,
-		Body:   body,
-		Header: headers,
-		Stream: upstream.Consume,
+		Client:                  p.client,
+		Method:                  method,
+		URL:                     targetURL,
+		Body:                    body,
+		Header:                  headers,
+		Stream:                  upstream.Consume,
+		OmitRequestBodyFromLogs: promptApplied,
 	})
 	if err != nil {
 		return err

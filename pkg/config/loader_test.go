@@ -50,32 +50,40 @@ func TestLoad(t *testing.T) {
 func TestEndpointDialectSnapshot(t *testing.T) {
 	const definition = `{
 		"models":{"m":{"request_types":["chat_completion"],"endpoints":[
-			{"provider":"p","url":"https://example.com","dialect_implementations":["chat_developer_to_system","chat_store_unsupported"]},
+			{"provider":"p","url":"https://example.com","dialect_implementations":["chat_developer_to_system","chat_store_unsupported","prompt_override"],"dialect_configs":{"prompt_override":{"mode":"append","system_prompt":"hello"}}},
 			{"provider":"p","url":"https://example.com"}]}},
 		"providers":{"p":{"protocol":"openai"}}
 	}`
-	want := []string{"chat_developer_to_system", "chat_store_unsupported"}
+	want := []string{"chat_developer_to_system", "chat_store_unsupported", "prompt_override"}
+	wantCfg := `{"mode":"append","system_prompt":"hello"}`
 	var cfg GatewayConfig
 	require.NoError(t, json.Unmarshal([]byte(definition), &cfg))
 	httpProvider := NewHTTPGatewayProvider("", "", false)
 	httpProvider.UpdateConfig(&cfg)
 	cfg.Models["m"].Endpoints[0].DialectImplementations[0] = "modified source"
+	cfg.Models["m"].Endpoints[0].DialectConfigs["prompt_override"] = json.RawMessage(`{"mode":"strip"}`)
 	cached, err := httpProvider.GetConfig(t.Context(), "m")
 	require.NoError(t, err)
 	resolved := Resolve(cached)["m"]
 	cached.Models["m"].Endpoints[0].DialectImplementations[0] = "modified response"
+	cached.Models["m"].Endpoints[0].DialectConfigs["prompt_override"][0] = 'X'
 	assert.Equal(t, want, resolved[0].DialectImplementations)
+	assert.JSONEq(t, wantCfg, string(resolved[0].DialectConfigs["prompt_override"]))
 	cachedAgain, err := httpProvider.GetConfig(t.Context(), "m")
 	require.NoError(t, err)
 	assert.Equal(t, want, cachedAgain.Models["m"].Endpoints[0].DialectImplementations)
+	assert.JSONEq(t, wantCfg, string(cachedAgain.Models["m"].Endpoints[0].DialectConfigs["prompt_override"]))
 
 	wire, err := json.Marshal(resolved)
 	require.NoError(t, err)
 	assert.Equal(t, 1, strings.Count(string(wire), `"dialect_implementations"`))
+	assert.Equal(t, 1, strings.Count(string(wire), `"dialect_configs"`))
 	var snapshots []ResolvedEndpoint
 	require.NoError(t, json.Unmarshal(wire, &snapshots))
 	assert.Equal(t, want, snapshots[0].DialectImplementations)
+	assert.JSONEq(t, wantCfg, string(snapshots[0].DialectConfigs["prompt_override"]))
 	assert.Empty(t, snapshots[1].DialectImplementations)
+	assert.Empty(t, snapshots[1].DialectConfigs)
 
 	v := viper.New()
 	v.SetConfigType("yaml")
@@ -86,7 +94,7 @@ models:
     endpoints:
       - provider: p
         url: https://example.com
-        dialect_implementations: [chat_developer_to_system, chat_store_unsupported]
+        dialect_implementations: [chat_developer_to_system, chat_store_unsupported, prompt_override]
 providers:
   p:
     protocol: openai

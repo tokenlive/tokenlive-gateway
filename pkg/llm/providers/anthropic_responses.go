@@ -62,12 +62,14 @@ func (i *anthropicResponsesInvoker) Invoke(gctx *core.GatewayContext, p core.Pro
 		streamMode = upstream.Handoff
 	}
 
+	body, promptApplied := applyPromptOverride(gctx.SelectedEndpoint, dialectProtocolAnthropic, req.Body)
 	resp, err := upstream.Call(gctx, upstream.Request{
-		Client: ap.client,
-		URL:    endpoint,
-		Body:   gctx.RawBody,
-		Header: h,
-		Stream: streamMode,
+		Client:                  ap.client,
+		URL:                     endpoint,
+		Body:                    body,
+		Header:                  h,
+		Stream:                  streamMode,
+		OmitRequestBodyFromLogs: promptApplied,
 	})
 	if err != nil {
 		return enrichAnthropicError(err, gctx.UpstreamBody)

@@ -153,6 +153,7 @@ func Resolve(cfg *GatewayConfig) map[string][]ResolvedEndpoint {
 				Abilities: append([]string(nil), abilities...),
 
 				DialectImplementations: append([]string(nil), ep.DialectImplementations...),
+				DialectConfigs:         CloneDialectConfigs(ep.DialectConfigs),
 
 				ID:               ep.ID,
 				Code:             ep.Code,

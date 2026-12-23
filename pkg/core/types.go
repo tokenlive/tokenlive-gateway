@@ -3,6 +3,7 @@ package core
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -54,6 +55,7 @@ type Endpoint struct {
 	Abilities        []string
 
 	DialectImplementations []string
+	DialectConfigs         map[string]json.RawMessage
 
 	// Per-endpoint rates; nil inherits Model Policy.Billing
 	InputPrice         *float64
