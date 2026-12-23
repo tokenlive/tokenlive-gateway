@@ -82,7 +82,7 @@ func (i *anthropicResponsesInvoker) Invoke(gctx *core.GatewayContext, p core.Pro
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err = io.ReadAll(resp.Body)
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
 	}
