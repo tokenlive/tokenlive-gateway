@@ -197,11 +197,15 @@ func TestGatewayContext_ResetAttempt_InteractionFields(t *testing.T) {
 		InteractionUsageSettled:    true,
 		OnInteractionCreated:       func(string) { callbackCalled = true },
 		UsageObserved:              true,
+		Delivery: DeliveryState{
+			Completed:     true,
+			ResponseID:    "resp_1",
+			ResponseModel: "m1",
+		},
 		Tags: map[string]string{
-			"interaction_id":            "int_partial",
-			"interaction_terminal_sent": "true",
-			"interaction_status":        "completed",
-			"custom_tag":                "keep-me",
+			"interaction_id":     "int_partial",
+			"interaction_status": "completed",
+			"custom_tag":         "keep-me",
 		},
 	}
 
@@ -210,10 +214,13 @@ func TestGatewayContext_ResetAttempt_InteractionFields(t *testing.T) {
 	if gctx.UsageObserved {
 		t.Fatal("expected UsageObserved == false after ResetAttempt")
 	}
+	if gctx.Delivery != (DeliveryState{}) {
+		t.Fatalf("expected Delivery cleared after ResetAttempt, got %+v", gctx.Delivery)
+	}
 	if gctx.InteractionID != "" {
 		t.Fatalf("expected InteractionID cleared for create op on ResetAttempt, got %q", gctx.InteractionID)
 	}
-	for _, k := range []string{"interaction_id", "interaction_terminal_sent", "interaction_status"} {
+	for _, k := range []string{"interaction_id", "interaction_status"} {
 		if _, ok := gctx.Tags[k]; ok {
 			t.Fatalf("expected per-attempt tag %q cleared", k)
 		}
@@ -246,8 +253,8 @@ func TestGatewayContext_ResetAttempt_InteractionFields(t *testing.T) {
 			InteractionOp: op,
 			InteractionID: "int_url_1",
 			UsageObserved: true,
-			Tags: map[string]string{
-				"interaction_terminal_sent": "true",
+			Delivery: DeliveryState{
+				Completed: true,
 			},
 		}
 		ctrlCtx.ResetAttempt()
@@ -257,8 +264,8 @@ func TestGatewayContext_ResetAttempt_InteractionFields(t *testing.T) {
 		if ctrlCtx.UsageObserved {
 			t.Fatalf("op=%s: expected UsageObserved cleared", op)
 		}
-		if _, ok := ctrlCtx.Tags["interaction_terminal_sent"]; ok {
-			t.Fatalf("op=%s: expected interaction_terminal_sent cleared", op)
+		if ctrlCtx.Delivery.Completed {
+			t.Fatalf("op=%s: expected Delivery.Completed cleared", op)
 		}
 	}
 }

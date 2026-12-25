@@ -136,6 +136,7 @@ func TryMockMessagesProbe(gctx *core.GatewayContext) (bool, error) {
 		gctx.ResponseWriter.Header().Set("Connection", "keep-alive")
 		gctx.ResponseWriter.Header().Set("X-Accel-Buffering", "no")
 		gctx.ResponseWriter.WriteHeader(http.StatusOK)
+		gctx.MarkCommitted()
 
 		msgID := normalizeAnthropicID(fmt.Sprintf("probe%d", time.Now().UnixNano()))
 
@@ -211,9 +212,9 @@ func TryMockMessagesProbe(gctx *core.GatewayContext) (bool, error) {
 			flusher.Flush()
 		}
 
+		gctx.Delivery.Completed = true
 		gctx.InputTokens = 5
 		gctx.OutputTokens = 1
-		gctx.TriggerFirstByte()
 		return true, nil
 	}
 

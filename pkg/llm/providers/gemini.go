@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"github.com/tokenlive/tokenlive-gateway/pkg/core"
-	"github.com/tokenlive/tokenlive-gateway/pkg/llm"
+	"github.com/tokenlive/tokenlive-gateway/pkg/llm/stream"
 	"github.com/tokenlive/tokenlive-gateway/pkg/llm/upstream"
 	"github.com/tokenlive/tokenlive-gateway/pkg/usage"
 )
@@ -125,18 +125,17 @@ func (p *GeminiProvider) doGenerateContent(gctx *core.GatewayContext) error {
 		URL:                     p.generateContentURL(model, gctx.IsStream),
 		Body:                    body,
 		Header:                  h,
-		Stream:                  upstream.Consume,
 		OmitRequestBodyFromLogs: promptApplied,
 	})
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
 
 	if gctx.IsStream {
-		return p.handleGenerateContentStream(gctx, resp)
+		return stream.RelayPassthrough(gctx, resp)
 	}
-	return p.handleGenerateContentNonStream(gctx, resp)
+	defer resp.Close()
+	return p.handleGenerateContentNonStream(gctx, resp.Response)
 }
 
 // geminiRequestBody keeps model selection in the upstream URL.
@@ -168,10 +167,6 @@ func (p *GeminiProvider) handleGenerateContentNonStream(gctx *core.GatewayContex
 	return nil
 }
 
-func (p *GeminiProvider) handleGenerateContentStream(gctx *core.GatewayContext, resp *http.Response) error {
-	return llm.PassthroughStream(gctx, resp, usage.Gemini)
-}
-
 type geminiInteractionsInvoker struct{}
 
 func (i *geminiInteractionsInvoker) Invoke(gctx *core.GatewayContext, p core.Provider) error {
@@ -198,23 +193,23 @@ func (p *GeminiProvider) doInteractions(gctx *core.GatewayContext) error {
 		URL:                     targetURL,
 		Body:                    body,
 		Header:                  headers,
-		Stream:                  upstream.Consume,
 		OmitRequestBodyFromLogs: promptApplied,
 	})
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
 
 	observe := newInteractionsObserver(gctx)
 	if gctx.IsStream {
-		return llm.PassthroughStream(gctx, resp, usage.GeminiInteractions, llm.WithEventObserver(func(ev llm.SSEEvent) {
-			if !ev.Done {
-				observe(ev.Event, ev.Data)
+		return stream.RelayPassthrough(gctx, resp, stream.WithEventObserver(func(ev stream.Event) bool {
+			if ev.Done {
+				return false
 			}
+			return observe(ev.Event, ev.Data)
 		}))
 	}
-	return p.handleInteractionsNonStream(gctx, resp, observe)
+	defer resp.Close()
+	return p.handleInteractionsNonStream(gctx, resp.Response, observe)
 }
 
 func (p *GeminiProvider) buildInteractionsRequest(gctx *core.GatewayContext) (string, string, []byte, http.Header, error) {
@@ -269,7 +264,7 @@ func filterInteractionsGetQuery(req *http.Request) string {
 	return dst.Encode()
 }
 
-func (p *GeminiProvider) handleInteractionsNonStream(gctx *core.GatewayContext, resp *http.Response, observe func(eventHeader, rawData string)) error {
+func (p *GeminiProvider) handleInteractionsNonStream(gctx *core.GatewayContext, resp *http.Response, observe func(eventHeader, rawData string) bool) error {
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
@@ -280,17 +275,19 @@ func (p *GeminiProvider) handleInteractionsNonStream(gctx *core.GatewayContext, 
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil
 	}
-	observe("", string(body))
+	if observe("", string(body)) {
+		gctx.Delivery.Completed = true
+	}
 	gctx.ObserveUsage(usage.GeminiInteractions(string(body)))
 	return nil
 }
 
-func newInteractionsObserver(gctx *core.GatewayContext) func(eventHeader, rawData string) {
+func newInteractionsObserver(gctx *core.GatewayContext) func(eventHeader, rawData string) bool {
 	saved := false
-	return func(eventHeader, rawData string) {
+	return func(eventHeader, rawData string) bool {
 		trimmed := strings.TrimSpace(rawData)
 		if trimmed == "" || trimmed == "[DONE]" {
-			return
+			return false
 		}
 		var payload struct {
 			ID            string `json:"id"`
@@ -303,7 +300,7 @@ func newInteractionsObserver(gctx *core.GatewayContext) func(eventHeader, rawDat
 			} `json:"interaction"`
 		}
 		if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
-			return
+			return false
 		}
 
 		eventType := payload.EventType
@@ -344,8 +341,9 @@ func newInteractionsObserver(gctx *core.GatewayContext) func(eventHeader, rawDat
 			if status == "" {
 				setGatewayTag(gctx, "interaction_status", terminalStatus)
 			}
-			setGatewayTag(gctx, "interaction_terminal_sent", "true")
+			return true
 		}
+		return false
 	}
 }
 

@@ -302,8 +302,8 @@ func TestStatusCollectorFilter_CompletedClientDisconnectWritesModelAndEndpointSt
 		Err:          fmt.Errorf("%w: context canceled", core.ErrClientDisconnected),
 		InputTokens:  100,
 		OutputTokens: 20,
-		Tags: map[string]string{
-			"response_completed_sent": "true",
+		Delivery: core.DeliveryState{
+			Completed: true,
 		},
 		SelectedEndpoint: &core.Endpoint{
 			ID:       "ep-joycode",

@@ -80,7 +80,7 @@ func CanFallbackModel(g *GatewayContext, err error) bool {
 	if err == nil || errors.Is(err, ErrFatalNoAvailableEndpoint) {
 		return false
 	}
-	if g != nil && (g.FatalErr != nil || g.TTFT > 0 || isAffinityNoDegrade(g)) {
+	if g != nil && (g.FatalErr != nil || g.Delivery.Committed || isAffinityNoDegrade(g)) {
 		return false
 	}
 	return errors.Is(err, ErrNoAvailableEndpoint)

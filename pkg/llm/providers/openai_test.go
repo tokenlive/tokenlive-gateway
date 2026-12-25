@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/tokenlive/tokenlive-gateway/pkg/core"
+	"github.com/tokenlive/tokenlive-gateway/pkg/llm/stream"
+	"github.com/tokenlive/tokenlive-gateway/pkg/llm/upstream"
 	"github.com/tokenlive/tokenlive-gateway/pkg/usage"
 )
 
@@ -186,7 +188,7 @@ func TestHandleOpenAIStream_SplitErrorFrameIsNotForwarded(t *testing.T) {
 		}},
 	}
 
-	err := handleOpenAIStream(gctx, resp)
+	err := stream.RelayPassthrough(gctx, upstream.NewResponse(resp, nil, nil))
 	if err == nil || !strings.Contains(err.Error(), "upstream stream returned error event") {
 		t.Fatalf("expected detected upstream error, got %v", err)
 	}
@@ -216,7 +218,7 @@ func TestHandleOpenAIStream_CROnlyErrorFrameIsNotForwarded(t *testing.T) {
 		}},
 	}
 
-	err := handleOpenAIStream(gctx, resp)
+	err := stream.RelayPassthrough(gctx, upstream.NewResponse(resp, nil, nil))
 	if err == nil || !strings.Contains(err.Error(), "upstream stream returned error event") {
 		t.Fatalf("expected detected upstream error, got %v", err)
 	}
@@ -248,16 +250,15 @@ func TestHandleOpenAIStream_RejectsWholeBatchBeforeUsageObservation(t *testing.T
 					wantBody, wantChars, wantStopped = accepted, 2, 1
 					wantUsage = usage.Tokens{InputTokens: 5, OutputTokens: 2}
 				}
-				err := handleOpenAIStream(g, &http.Response{Body: &chunkedStreamReadCloser{chunks: chunks}})
+				err := stream.RelayPassthrough(g, upstream.NewResponse(&http.Response{Body: &chunkedStreamReadCloser{chunks: chunks}}, nil, nil))
 				if err == nil || !strings.Contains(err.Error(), "batch failed") {
 					t.Fatalf("expected batch rejection, got %v", err)
 				}
 				if rec.Body.String() != wantBody || g.Usage() != wantUsage || g.TransmittedChars != wantChars || stopped != wantStopped || (g.TTFT > 0) != priorBatch {
 					t.Fatalf("rejected batch leaked: body=%q usage=%+v chars=%d timers=%d TTFT=%v", rec.Body.String(), g.Usage(), g.TransmittedChars, stopped, g.TTFT)
 				}
-				// Metadata retains its established pre-validation event ordering.
-				if requestType == core.RequestTypeResponses && (g.GetTagValue("response_id") != "resp_rejected" || g.GetTagValue("response_model") != "upstream" || g.GetTagValue("response_completed_sent") != "true") {
-					t.Fatalf("Responses metadata changed: %v", g.Tags)
+				if g.Delivery.ResponseID != "" || g.Delivery.ResponseModel != "" || g.Delivery.Completed {
+					t.Fatalf("rejected batch polluted Delivery state: %+v", g.Delivery)
 				}
 			})
 		}
@@ -269,7 +270,7 @@ func TestHandleOpenAIStream_CommentOnlyBatchIsForwarded(t *testing.T) {
 	rec := httptest.NewRecorder()
 	g := core.AcquireContext(rec, httptest.NewRequest(http.MethodPost, "/", nil))
 	defer core.ReleaseContext(g)
-	if err := handleOpenAIStream(g, &http.Response{Body: io.NopCloser(strings.NewReader(body))}); err != nil {
+	if err := stream.RelayPassthrough(g, upstream.NewResponse(&http.Response{Body: io.NopCloser(strings.NewReader(body))}, nil, nil)); err != nil {
 		t.Fatal(err)
 	}
 	if rec.Body.String() != body || !rec.Flushed || g.TTFT <= 0 || g.Usage() != (usage.Tokens{}) {
@@ -282,7 +283,7 @@ func TestHandleOpenAIStream_RawJSONErrorIsNotForwarded(t *testing.T) {
 		rec := httptest.NewRecorder()
 		g := core.AcquireContext(rec, httptest.NewRequest(http.MethodPost, "/", nil))
 		body := `{"error":{"message":"raw failure"}}` + suffix
-		err := handleOpenAIStream(g, &http.Response{Body: io.NopCloser(strings.NewReader(body))})
+		err := stream.RelayPassthrough(g, upstream.NewResponse(&http.Response{Body: io.NopCloser(strings.NewReader(body))}, nil, nil))
 		if err == nil || !strings.Contains(err.Error(), "upstream returned JSON error: raw failure") {
 			t.Fatalf("raw error = %v", err)
 		}
@@ -315,7 +316,7 @@ func TestHandleOpenAIStream_SplitNormalFramesAreForwardedUnchanged(t *testing.T)
 		}},
 	}
 
-	if err := handleOpenAIStream(gctx, resp); err != nil {
+	if err := stream.RelayPassthrough(gctx, upstream.NewResponse(resp, nil, nil)); err != nil {
 		t.Fatalf("expected normal split stream to succeed, got %v", err)
 	}
 	if got, want := rec.Body.String(), firstFrame+usageFrame+doneFrame; got != want {
@@ -349,7 +350,7 @@ func TestHandleOpenAIStream_ClientDisconnectIsClassified(t *testing.T) {
 		},
 	}
 
-	err := handleOpenAIStream(gctx, resp)
+	err := stream.RelayPassthrough(gctx, upstream.NewResponse(resp, nil, nil))
 	if !errors.Is(err, core.ErrClientDisconnected) {
 		t.Fatalf("expected client disconnect classification, got %v", err)
 	}
@@ -376,11 +377,11 @@ func TestHandleOpenAIStream_ClientDisconnectAfterCompletedEventSucceeds(t *testi
 		},
 	}
 
-	if err := handleOpenAIStream(gctx, resp); err != nil {
+	if err := stream.RelayPassthrough(gctx, upstream.NewResponse(resp, nil, nil)); err != nil {
 		t.Fatalf("completed response followed by client cancellation must succeed, got %v", err)
 	}
-	if gctx.GetTagValue("response_completed_sent") != "true" {
-		t.Fatal("expected completed response tag")
+	if !gctx.Delivery.Completed {
+		t.Fatal("expected Delivery.Completed=true")
 	}
 	if gctx.InputTokens != 15 || gctx.OutputTokens != 11 {
 		t.Fatalf("expected usage 15/11, got %d/%d", gctx.InputTokens, gctx.OutputTokens)
@@ -404,7 +405,7 @@ func TestHandleOpenAIStream_UpstreamCancellationRemainsFailure(t *testing.T) {
 		},
 	}
 
-	err := handleOpenAIStream(gctx, resp)
+	err := stream.RelayPassthrough(gctx, upstream.NewResponse(resp, nil, nil))
 	if err == nil {
 		t.Fatal("expected upstream cancellation to remain an error")
 	}
@@ -433,14 +434,14 @@ func TestHandleOpenAIStream_TruncatedCompletionAtEOFStaysIncomplete(t *testing.T
 		}},
 	}
 
-	err := handleOpenAIStream(gctx, resp)
+	err := stream.RelayPassthrough(gctx, upstream.NewResponse(resp, nil, nil))
 	if err == nil || !strings.Contains(err.Error(), "incomplete SSE frame") {
 		t.Fatalf("expected incomplete SSE frame error, got %v", err)
 	}
 	if got := rec.Body.String(); got != createdFrame {
 		t.Fatalf("truncated frame must not be forwarded:\nwant %q\ngot  %q", createdFrame, got)
 	}
-	if gctx.GetTagValue("response_completed_sent") != "" {
+	if gctx.Delivery.Completed {
 		t.Fatal("truncated response.completed must not mark the response complete")
 	}
 	if gctx.Usage() != (usage.Tokens{}) {
@@ -462,7 +463,7 @@ func TestHandleOpenAIStream_OversizedFrameIsRejectedBeforeForwarding(t *testing.
 		Body: io.NopCloser(strings.NewReader("data: " + strings.Repeat("x", (1<<20)+1))),
 	}
 
-	err := handleOpenAIStream(gctx, resp)
+	err := stream.RelayPassthrough(gctx, upstream.NewResponse(resp, nil, nil))
 	if err == nil || !strings.Contains(err.Error(), "SSE frame exceeds") {
 		t.Fatalf("expected oversized SSE frame error, got %v", err)
 	}

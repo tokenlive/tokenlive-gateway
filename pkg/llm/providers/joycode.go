@@ -19,6 +19,7 @@ import (
 
 	"github.com/tokenlive/tokenlive-gateway/pkg/core"
 	"github.com/tokenlive/tokenlive-gateway/pkg/llm"
+	"github.com/tokenlive/tokenlive-gateway/pkg/llm/stream"
 	"github.com/tokenlive/tokenlive-gateway/pkg/llm/translate"
 	"github.com/tokenlive/tokenlive-gateway/pkg/llm/upstream"
 	"github.com/tokenlive/tokenlive-gateway/pkg/usage"
@@ -177,13 +178,21 @@ func (i *joycodeResponsesInvoker) Invoke(gctx *core.GatewayContext, p core.Provi
 		if err != nil {
 			return fmt.Errorf("translate responses to chat completion: %w", err)
 		}
-		if err := jp.doOpenAIRequest(gctx, "chat_completions", newBody); err != nil {
+		resp, err := jp.callOpenAI(gctx, "chat_completions", newBody)
+		if err != nil {
 			return err
 		}
 
 		if gctx.IsStream {
-			return handleResponsesStream(gctx, gctx.UpstreamResponse, toolMapper)
+			return relayResponsesStream(gctx, resp, toolMapper)
 		}
+		defer resp.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return fmt.Errorf("read response body: %w", err)
+		}
+		gctx.UpstreamBody = body
+		gctx.TriggerFirstByte()
 		if err := translateResponsesNonStreamResponse(gctx, toolMapper); err != nil {
 			return fmt.Errorf("translate response: %w", err)
 		}
@@ -204,17 +213,17 @@ func (p *JoyCodeProvider) invokeAnthropicResponses(gctx *core.GatewayContext, mo
 	}
 	gctx.RawBody = injectJoyCodePayload(adaptThinkingBehavior(translated.Body))
 
-	resp, err := p.callAnthropic(gctx, gctx.RawBody, upstream.Handoff)
+	resp, err := p.callAnthropic(gctx, gctx.RawBody)
 	if err != nil {
 		return enrichAnthropicError(err, gctx.UpstreamBody)
 	}
 	if gctx.IsStream {
 		// JoyCode anthropic_completions may wrap inner SSE as data: event: / data: data:.
 		// Unwrap is transport-only; standard Anthropic SSE is passed through unchanged.
-		resp.Body = newJoycodeResponsesUnwrapReader(resp.Body)
-		return handleAnthropicResponsesStream(gctx, resp)
+		resp.WrapBody(newJoycodeResponsesUnwrapReader)
+		return relayAnthropicResponsesStream(gctx, resp)
 	}
-	defer resp.Body.Close()
+	defer resp.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return fmt.Errorf("read response body: %w", err)
@@ -234,7 +243,7 @@ func (p *JoyCodeProvider) invokeAnthropicResponses(gctx *core.GatewayContext, mo
 	return nil
 }
 
-func (p *JoyCodeProvider) callAnthropic(gctx *core.GatewayContext, body []byte, streamMode upstream.StreamDisposition) (*http.Response, error) {
+func (p *JoyCodeProvider) callAnthropic(gctx *core.GatewayContext, body []byte) (*upstream.Response, error) {
 	body, promptApplied := applyPromptOverride(gctx.SelectedEndpoint, dialectProtocolAnthropic, body)
 	var endpoint string
 	if strings.HasPrefix(p.baseURL, "https://") {
@@ -251,7 +260,6 @@ func (p *JoyCodeProvider) callAnthropic(gctx *core.GatewayContext, body []byte, 
 		URL:                     endpoint,
 		Body:                    body,
 		Header:                  joyCodeAuthHeaders(gctx, p.getEffectiveAPIKey(gctx), true),
-		Stream:                  streamMode,
 		OmitRequestBodyFromLogs: promptApplied,
 	})
 }
@@ -269,16 +277,23 @@ func endpointDeclaresRequestType(ep *core.Endpoint, requestType core.RequestType
 }
 
 func (p *JoyCodeProvider) invokeNativeResponses(gctx *core.GatewayContext) error {
-	if err := p.doOpenAIRequest(gctx, "responses_completions", gctx.RawBody); err != nil {
+	resp, err := p.callOpenAI(gctx, "responses_completions", gctx.RawBody)
+	if err != nil {
 		return err
 	}
 	if gctx.IsStream {
 		// JoyCode responses_completions 返回双层包裹的 SSE（data: event: xxx / data: data: {...}），
 		// 需还原为标准的 event:/data: 成对帧，否则客户端无法解析。
-		gctx.UpstreamResponse.Body = newJoycodeResponsesUnwrapReader(gctx.UpstreamResponse.Body)
-		defer gctx.UpstreamResponse.Body.Close()
-		return handleOpenAIStream(gctx, gctx.UpstreamResponse)
+		resp.WrapBody(newJoycodeResponsesUnwrapReader)
+		return stream.RelayPassthrough(gctx, resp)
 	}
+	defer resp.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read response body: %w", err)
+	}
+	gctx.UpstreamBody = body
+	gctx.TriggerFirstByte()
 	var response map[string]interface{}
 	if err := json.Unmarshal(gctx.UpstreamBody, &response); err == nil {
 		gctx.Response = response
@@ -424,13 +439,21 @@ func (i *joycodeMessagesInvoker) Invoke(gctx *core.GatewayContext, p core.Provid
 	if err != nil {
 		return err
 	}
-	if err := jp.doOpenAIRequest(gctx, "chat_completions", newBody); err != nil {
+	resp, err := jp.callOpenAI(gctx, "chat_completions", newBody)
+	if err != nil {
 		return err
 	}
 
 	if gctx.IsStream {
-		return handleMessagesStream(gctx, gctx.UpstreamResponse)
+		return relayMessagesStream(gctx, resp)
 	}
+	defer resp.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read response body: %w", err)
+	}
+	gctx.UpstreamBody = body
+	gctx.TriggerFirstByte()
 	if err := translateNonStreamResponse(gctx); err != nil {
 		return fmt.Errorf("translate response: %w", err)
 	}
@@ -441,14 +464,14 @@ func (i *joycodeMessagesInvoker) Invoke(gctx *core.GatewayContext, p core.Provid
 // JoyCode core request handling logic
 // ==========================================
 
-// doOpenAIRequest sends a request to the standard OpenAI /v2 endpoint and stores response on gctx
-func (p *JoyCodeProvider) doOpenAIRequest(gctx *core.GatewayContext, functionID string, body []byte) error {
+// callOpenAI sends a request to the standard OpenAI /v2 endpoint and returns the owning *upstream.Response.
+func (p *JoyCodeProvider) callOpenAI(gctx *core.GatewayContext, functionID string, body []byte) (*upstream.Response, error) {
 	hasDialect := functionID == "chat_completions" && hasChatDialects(gctx.SelectedEndpoint)
 	if hasDialect {
 		var err error
 		body, err = adaptChatDialect(gctx.SelectedEndpoint.DialectImplementations, body)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	promptApplied := false
@@ -462,7 +485,7 @@ func (p *JoyCodeProvider) doOpenAIRequest(gctx *core.GatewayContext, functionID 
 		var err error
 		endpoint, err = signJoyCodeGatewayURL(p.baseURL, functionID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	} else {
 		if functionID == "responses_completions" {
@@ -473,30 +496,13 @@ func (p *JoyCodeProvider) doOpenAIRequest(gctx *core.GatewayContext, functionID 
 	}
 
 	reqBody := injectJoyCodePayload(body)
-	resp, err := upstream.Call(gctx, upstream.Request{
-		Client: p.client,
-		URL:    endpoint,
-		Body:   reqBody,
-		Header: joyCodeAuthHeaders(gctx, p.getEffectiveAPIKey(gctx), false),
-		Stream: upstream.Consume,
-
+	return upstream.Call(gctx, upstream.Request{
+		Client:                  p.client,
+		URL:                     endpoint,
+		Body:                    reqBody,
+		Header:                  joyCodeAuthHeaders(gctx, p.getEffectiveAPIKey(gctx), false),
 		OmitRequestBodyFromLogs: hasDialect || promptApplied,
 	})
-	if err != nil {
-		return err
-	}
-
-	gctx.UpstreamResponse = resp
-	if !gctx.IsStream {
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			return fmt.Errorf("read response body: %w", err)
-		}
-		gctx.UpstreamBody = body
-		gctx.TriggerFirstByte()
-	}
-	return nil
 }
 
 func (p *JoyCodeProvider) getEffectiveAPIKey(gctx *core.GatewayContext) string {
@@ -508,15 +514,21 @@ func (p *JoyCodeProvider) getEffectiveAPIKey(gctx *core.GatewayContext) string {
 
 // invokeOpenAI sends a request to the standard OpenAI /v2 endpoint and handles the response
 func (p *JoyCodeProvider) invokeOpenAI(gctx *core.GatewayContext, model string) error {
-	if err := p.doOpenAIRequest(gctx, "chat_completions", gctx.RawBody); err != nil {
+	resp, err := p.callOpenAI(gctx, "chat_completions", gctx.RawBody)
+	if err != nil {
 		return err
 	}
 
 	if gctx.IsStream {
-		defer gctx.UpstreamResponse.Body.Close()
-		// Standard models use standard OpenAI stream parsing
-		return handleOpenAIStream(gctx, gctx.UpstreamResponse)
+		return stream.RelayPassthrough(gctx, resp)
 	}
+	defer resp.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read response body: %w", err)
+	}
+	gctx.UpstreamBody = body
+	gctx.TriggerFirstByte()
 
 	// Token stats
 	gctx.ObserveUsage(usage.OpenAI(string(gctx.UpstreamBody)))
@@ -538,20 +550,18 @@ func (p *JoyCodeProvider) invokeAnthropic(gctx *core.GatewayContext, model strin
 	anthropicBody = adaptThinkingBehavior(anthropicBody)
 	anthropicBody = injectJoyCodePayload(anthropicBody)
 
-	resp, err := p.callAnthropic(gctx, anthropicBody, upstream.Consume)
+	resp, err := p.callAnthropic(gctx, anthropicBody)
 	if err != nil {
 		return err
 	}
 
 	if gctx.IsStream {
-		// Intercept and translate streaming (Anthropic SSE -> OpenAI SSE).
-		// handleAnthropicStreamToOpenAI closes resp.Body itself.
-		return p.handleAnthropicStreamToOpenAI(gctx, resp)
+		return stream.RelayTranslated(gctx, resp, newMessagesToChatCodec(gctx.Model))
 	}
 
 	// Non-streaming response translation
+	defer resp.Close()
 	body, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
 	if err != nil {
 		return fmt.Errorf("read response body: %w", err)
 	}
@@ -575,25 +585,18 @@ func (p *JoyCodeProvider) doAnthropicMessagesDirect(gctx *core.GatewayContext, m
 		rawBody = corrected
 	}
 	adaptedBody := injectJoyCodePayload(adaptThinkingBehavior(cleanThinkingInHistory(rawBody)))
-	resp, err := p.callAnthropic(gctx, adaptedBody, upstream.Consume)
+	resp, err := p.callAnthropic(gctx, adaptedBody)
 	if err != nil {
 		return err
 	}
 
 	if gctx.IsStream {
-		contentType := resp.Header.Get("Content-Type")
-		if !strings.Contains(strings.ToLower(contentType), "text/event-stream") {
-			body, _ := io.ReadAll(resp.Body)
-			gctx.UpstreamBody = body
-			resp.Body.Close()
-			return fmt.Errorf("upstream stream request returned non-stream content-type: %s, body: %s", contentType, string(body))
-		}
-		return p.handleMessagesStream(gctx, resp)
+		return stream.RelayPassthrough(gctx, resp)
 	}
 
 	// Non-streaming: read body directly
+	defer resp.Close()
 	body, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
 	if err != nil {
 		return fmt.Errorf("read response body: %w", err)
 	}
@@ -603,11 +606,6 @@ func (p *JoyCodeProvider) doAnthropicMessagesDirect(gctx *core.GatewayContext, m
 	// Token stats
 	gctx.ObserveUsage(usage.Anthropic(string(body)))
 	return nil
-}
-
-// handleMessagesStream transparently passes through Anthropic SSE format streams
-func (p *JoyCodeProvider) handleMessagesStream(gctx *core.GatewayContext, resp *http.Response) error {
-	return llm.PassthroughStream(gctx, resp, usage.Anthropic)
 }
 
 // ==========================================
@@ -626,68 +624,6 @@ func translateAnthropicToOpenAINonStream(anthropicBody []byte, model string) ([]
 		return nil, err
 	}
 	return res.Body, nil
-}
-
-// handleAnthropicStreamToOpenAI intercepts Anthropic streaming SSE, translates and reassembles into OpenAI SSE chunks in real time.
-// Protocol translation is handled by translate.MessagesToChatStream; this function only does SSE framing and output.
-func (p *JoyCodeProvider) handleAnthropicStreamToOpenAI(gctx *core.GatewayContext, resp *http.Response) error {
-	gctx.ResponseWriter.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	gctx.ResponseWriter.Header().Set("Cache-Control", "no-cache")
-	gctx.ResponseWriter.Header().Set("Connection", "keep-alive")
-	gctx.ResponseWriter.Header().Set("X-Accel-Buffering", "no")
-	gctx.ResponseWriter.WriteHeader(http.StatusOK)
-
-	flusher, hasFlusher := gctx.ResponseWriter.(http.Flusher)
-	defer resp.Body.Close()
-
-	parser := llm.NewSSEParser()
-	stream := translate.NewMessagesToChatStream(gctx.Model)
-	buf := make([]byte, 4096)
-
-	for {
-		n, err := resp.Body.Read(buf)
-		if n > 0 {
-			events := parser.Feed(buf[:n])
-			for _, ev := range events {
-				gctx.TriggerFirstByte()
-
-				if ev.Done {
-					_, _ = fmt.Fprint(gctx.ResponseWriter, "data: [DONE]\n\n")
-					if hasFlusher {
-						flusher.Flush()
-					}
-					return nil
-				}
-
-				chunks, meta := stream.FeedJSON(ev.Data)
-				gctx.MergeUsage(meta.TokenUsage)
-				if meta.TransmittedChars > 0 {
-					gctx.TransmittedChars += meta.TransmittedChars
-				}
-
-				for _, c := range chunks {
-					_ = writeSSEData(gctx.ResponseWriter, c)
-					if hasFlusher {
-						flusher.Flush()
-					}
-				}
-				if meta.EmitDone {
-					_, _ = fmt.Fprint(gctx.ResponseWriter, "data: [DONE]\n\n")
-					if hasFlusher {
-						flusher.Flush()
-					}
-					return nil
-				}
-			}
-		}
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return fmt.Errorf("read upstream stream: %w", err)
-		}
-	}
-	return nil
 }
 
 // joyCodeAuthHeaders builds the JoyCode auth/config headers plus (for Anthropic protocol)

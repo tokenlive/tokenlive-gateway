@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/tokenlive/tokenlive-gateway/pkg/core"
+	"github.com/tokenlive/tokenlive-gateway/pkg/llm/upstream"
 )
 
 func TestOpenAIResponses_Translation_NonStream(t *testing.T) {
@@ -982,25 +983,15 @@ func TestOpenAIResponses_Translation_ToolCalls_Stream_ClientCancelAfterFinish(t 
 	gctx.IsStream = true
 
 	resp := &http.Response{Body: &readOnceErrorCloser{data: []byte(stream), err: context.Canceled}}
-	err := handleResponsesStream(gctx, resp, nil)
-	if err != nil {
-		t.Fatalf("expected completed tool call followed by client cancellation to succeed, got %v", err)
+	err := relayResponsesStream(gctx, upstream.NewResponse(resp, nil, nil), nil)
+	if !errors.Is(err, core.ErrClientDisconnected) {
+		t.Fatalf("expected client disconnect before response.completed is delivered, got %v", err)
 	}
-
-	respBody := w.Body.String()
-	for _, expected := range []string{
-		`event: response.function_call.arguments.done`,
-		`"arguments":"{\"cmd\":\"ls\"}"`,
-		`event: response.output_item.done`,
-		`event: response.completed`,
-		`data: [DONE]`,
-	} {
-		if !strings.Contains(respBody, expected) {
-			t.Errorf("expected response stream to contain %q, but got:\n%s", expected, respBody)
-		}
+	if gctx.Delivery.Completed {
+		t.Fatal("Delivery.Completed must remain false when client cancels before response.completed")
 	}
-	if gctx.GetTagValue("response_completed_sent") != "true" {
-		t.Error("expected response_completed_sent tag to be set")
+	if strings.Contains(w.Body.String(), `event: response.completed`) {
+		t.Fatalf("incomplete stream must not emit response.completed:\n%s", w.Body.String())
 	}
 }
 
@@ -1018,15 +1009,15 @@ func TestOpenAIResponses_Translation_ToolCalls_Stream_ClientCancelBeforeFinishIs
 	gctx.IsStream = true
 
 	resp := &http.Response{Body: &readOnceErrorCloser{data: []byte(stream), err: context.Canceled}}
-	err := handleResponsesStream(gctx, resp, nil)
+	err := relayResponsesStream(gctx, upstream.NewResponse(resp, nil, nil), nil)
 	if !errors.Is(err, core.ErrClientDisconnected) {
 		t.Fatalf("expected client disconnect classification, got %v", err)
 	}
-	if !strings.Contains(w.Body.String(), `event: response.output_item.added`) || gctx.GetTagValue("response_id") != "resp_gen-client-cancel" {
-		t.Fatalf("cancel fixture must actually translate before cancellation: %s / %v", w.Body.String(), gctx.Tags)
+	if !strings.Contains(w.Body.String(), `event: response.output_item.added`) || gctx.Delivery.ResponseID != "resp_gen-client-cancel" {
+		t.Fatalf("cancel fixture must actually translate before cancellation: %s / %+v", w.Body.String(), gctx.Delivery)
 	}
-	if gctx.GetTagValue("response_completed_sent") != "" {
-		t.Fatalf("cancel before finish marked completion: %v", gctx.Tags)
+	if gctx.Delivery.Completed {
+		t.Fatalf("cancel before finish marked completion: %+v", gctx.Delivery)
 	}
 	if strings.Contains(w.Body.String(), `event: response.completed`) {
 		t.Fatalf("incomplete stream must not be finalized as completed:\n%s", w.Body.String())
@@ -1045,15 +1036,15 @@ func TestOpenAIResponses_Translation_ToolCalls_Stream_UpstreamErrorAfterFinishSt
 	gctx.IsStream = true
 
 	resp := &http.Response{Body: &readOnceErrorCloser{data: []byte(stream), err: upstreamErr}}
-	err := handleResponsesStream(gctx, resp, nil)
+	err := relayResponsesStream(gctx, upstream.NewResponse(resp, nil, nil), nil)
 	if !errors.Is(err, upstreamErr) {
 		t.Fatalf("expected genuine upstream read error to remain fatal, got %v", err)
 	}
-	if !strings.Contains(w.Body.String(), "event: response.created") || gctx.GetTagValue("response_id") != "resp_gen-upstream-error" {
-		t.Fatalf("finish fixture must be parsed before read error: %s / %v", w.Body.String(), gctx.Tags)
+	if !strings.Contains(w.Body.String(), "event: response.created") || gctx.Delivery.ResponseID != "resp_gen-upstream-error" {
+		t.Fatalf("finish fixture must be parsed before read error: %s / %+v", w.Body.String(), gctx.Delivery)
 	}
-	if strings.Contains(w.Body.String(), "event: response.completed") || gctx.GetTagValue("response_completed_sent") != "" {
-		t.Fatalf("generic read error must not finalize: %s / %v", w.Body.String(), gctx.Tags)
+	if strings.Contains(w.Body.String(), "event: response.completed") || gctx.Delivery.Completed {
+		t.Fatalf("generic read error must not finalize: %s / %+v", w.Body.String(), gctx.Delivery)
 	}
 }
 
@@ -1076,17 +1067,20 @@ func TestHandleResponsesStream_BatchPrescanBeforeHeaders(t *testing.T) {
 			ttftStopped := 0
 			gctx.RegisterTTFTimer(func() { ttftStopped++ })
 			body := &readOnceErrorCloser{data: []byte(strings.Join(tc.frames, "\n\n") + "\n\n"), err: io.EOF}
-			err := handleResponsesStream(gctx, &http.Response{Body: body}, nil)
+			err := relayResponsesStream(gctx, upstream.NewResponse(&http.Response{Body: body}, nil, nil), nil)
 			if tc.fatal {
 				if err == nil || !strings.Contains(err.Error(), "outer (cause: inner)") {
 					t.Fatalf("fatal error = %v", err)
 				}
-				if w.Body.Len() != 0 || w.Header().Get("Content-Type") != "" || ttftStopped != 0 || gctx.TTFT != 0 || len(gctx.Tags) != 0 {
-					t.Fatalf("fatal batch wrote headers/events/tags: %s / %v / %v", w.Body.String(), w.Header(), gctx.Tags)
+				if w.Body.Len() != 0 || w.Header().Get("Content-Type") != "" || ttftStopped != 0 || gctx.TTFT != 0 {
+					t.Fatalf("fatal batch committed before rejecting: body=%q content-type=%q ttftStopped=%d ttft=%v", w.Body.String(), w.Header().Get("Content-Type"), ttftStopped, gctx.TTFT)
+				}
+				if gctx.Delivery.Committed || gctx.Delivery.Completed || len(gctx.Tags) != 0 {
+					t.Fatalf("fatal batch mutated delivery/tags: delivery=%+v tags=%v", gctx.Delivery, gctx.Tags)
 				}
 			} else {
-				if err != nil || !w.Flushed || ttftStopped != 1 || w.Header().Get("Content-Type") != "text/event-stream" || gctx.GetTagValue("response_completed_sent") != "true" {
-					t.Fatalf("finish-before-error = %v / %s / %v", err, w.Body.String(), gctx.Tags)
+				if err != nil || !w.Flushed || ttftStopped != 1 || w.Header().Get("Content-Type") != "text/event-stream" || !gctx.Delivery.Completed {
+					t.Fatalf("finish-before-error = %v / %s / %+v", err, w.Body.String(), gctx.Delivery)
 				}
 				if strings.Contains(w.Body.String(), "outer") {
 					t.Fatal("ignored error leaked downstream")
@@ -1104,13 +1098,13 @@ func TestHandleResponsesStream_RawErrorEmptyAndDoneOnly(t *testing.T) {
 		{"raw-json", `{"error":{"message":"raw fail"}}`, "upstream returned JSON error: raw fail", false},
 		{"raw-malformed", `{"error":`, "upstream stream returned JSON error body", false},
 		{"empty", "", "upstream stream closed before sending any data", false},
-		{"done-only", "data: [DONE]\n\n", "", true},
+		{"done-only", "data: [DONE]\n\n", "upstream stream closed before sending any data", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			gctx := core.AcquireContext(w, httptest.NewRequest("POST", "/v1/responses", nil))
 			defer core.ReleaseContext(gctx)
-			err := handleResponsesStream(gctx, &http.Response{Body: io.NopCloser(strings.NewReader(tc.body))}, nil)
+			err := relayResponsesStream(gctx, upstream.NewResponse(&http.Response{Body: io.NopCloser(strings.NewReader(tc.body))}, nil, nil), nil)
 			if tc.err != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.err) {
 					t.Fatalf("error = %v", err)
@@ -1118,8 +1112,8 @@ func TestHandleResponsesStream_RawErrorEmptyAndDoneOnly(t *testing.T) {
 			} else if err != nil {
 				t.Fatal(err)
 			}
-			if (w.Header().Get("Content-Type") == "text/event-stream") != tc.headers || w.Body.Len() != 0 || gctx.GetTagValue("response_completed_sent") != "" {
-				t.Fatalf("empty/done-only/raw behavior = %s / %v / %v", w.Body.String(), w.Header(), gctx.Tags)
+			if (w.Header().Get("Content-Type") == "text/event-stream") != tc.headers || w.Body.Len() != 0 || gctx.Delivery.Completed {
+				t.Fatalf("empty/done-only/raw behavior = %s / %v / %+v", w.Body.String(), w.Header(), gctx.Delivery)
 			}
 		})
 	}
@@ -1146,7 +1140,7 @@ func TestHandleResponsesStream_FragmentationAndCallerLatestUsage(t *testing.T) {
 			gctx.CacheCreationTokens = 4
 			ttftStopped := 0
 			gctx.RegisterTTFTimer(func() { ttftStopped++ })
-			if err := handleResponsesStream(gctx, &http.Response{Body: body}, nil); err != nil {
+			if err := relayResponsesStream(gctx, upstream.NewResponse(&http.Response{Body: body}, nil, nil), nil); err != nil {
 				t.Fatal(err)
 			}
 			if !body.closed || !w.Flushed || ttftStopped != 1 || gctx.TTFT <= 0 {
@@ -1155,8 +1149,8 @@ func TestHandleResponsesStream_FragmentationAndCallerLatestUsage(t *testing.T) {
 			if gctx.InputTokens != 11 || gctx.OutputTokens != tc.output || gctx.CachedTokens != 2 || gctx.CacheCreationTokens != 4 || gctx.TransmittedChars != 6 {
 				t.Fatalf("latest usage/bytes = %+v", gctx)
 			}
-			if gctx.GetTagValue("response_id") != "resp_fragment" || gctx.GetTagValue("response_model") != "upstream" || gctx.GetTagValue("response_completed_sent") != "true" {
-				t.Fatalf("tags = %v", gctx.Tags)
+			if gctx.Delivery.ResponseID != "resp_fragment" || gctx.Delivery.ResponseModel != "upstream" || !gctx.Delivery.Completed {
+				t.Fatalf("delivery = %+v", gctx.Delivery)
 			}
 			assertChatResponsesTerminalUsage(t, w.Body.String(), 11, tc.output)
 			if strings.Count(w.Body.String(), "data: [DONE]\n\n") != 1 {
@@ -1243,15 +1237,15 @@ func TestHandleResponsesStream_WriteFailureCountsOnlySentDeltas(t *testing.T) {
 			defer core.ReleaseContext(gctx)
 			gctx.Model = "test"
 			frame := `data: {"id":"chatcmpl-write","choices":[{"delta":{"reasoning_content":"思考","content":"答"},"finish_reason":"stop"}]}` + "\n\n"
-			err := handleResponsesStream(gctx, &http.Response{Body: io.NopCloser(strings.NewReader(frame))}, nil)
-			if !errors.Is(err, writeErr) {
+			err := relayResponsesStream(gctx, upstream.NewResponse(&http.Response{Body: io.NopCloser(strings.NewReader(frame))}, nil, nil), nil)
+			if !errors.Is(err, core.ErrClientDisconnected) || !errors.Is(err, writeErr) {
 				t.Fatalf("write error = %v", err)
 			}
 			if gctx.TransmittedChars != tc.want {
 				t.Fatalf("transmitted bytes = %d, want %d", gctx.TransmittedChars, tc.want)
 			}
-			if gctx.GetTagValue("response_completed_sent") != "" || strings.Contains(w.Body.String(), "data: [DONE]") {
-				t.Fatalf("failed terminal write must not mark completion: %v / %s", gctx.Tags, w.Body.String())
+			if gctx.Delivery.Completed || strings.Contains(w.Body.String(), "data: [DONE]") {
+				t.Fatalf("failed terminal write must not mark completion: %+v / %s", gctx.Delivery, w.Body.String())
 			}
 		})
 	}
@@ -1469,8 +1463,8 @@ func TestOpenAIResponses_Translation_Text_Stream_TrailingErrorAfterStopSwallowed
 
 	respBody := w.Body.String()
 	assertChatResponsesTerminalUsage(t, respBody, 10, 4)
-	if gctx.InputTokens != 10 || gctx.OutputTokens != 4 || gctx.TransmittedChars != 15 || gctx.GetTagValue("response_completed_sent") != "true" {
-		t.Fatalf("late usage/unicode bytes/tags = %d/%d/%d/%v", gctx.InputTokens, gctx.OutputTokens, gctx.TransmittedChars, gctx.Tags)
+	if gctx.InputTokens != 10 || gctx.OutputTokens != 4 || gctx.TransmittedChars != 15 || !gctx.Delivery.Completed {
+		t.Fatalf("late usage/unicode bytes/delivery = %d/%d/%d/%+v", gctx.InputTokens, gctx.OutputTokens, gctx.TransmittedChars, gctx.Delivery)
 	}
 	for _, expected := range []string{
 		`"text":"你好，世界"`,

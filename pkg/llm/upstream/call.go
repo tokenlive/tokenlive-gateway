@@ -8,40 +8,126 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tokenlive/tokenlive-gateway/pkg/core"
-	"github.com/tokenlive/tokenlive-gateway/pkg/llm"
 
 	"go.uber.org/zap"
-)
-
-// StreamDisposition controls body ownership after a successful Call.
-// Call never closes body; caller must Close. Semantics:
-//   - Consume: caller reads and closes (passthrough stream/non-stream)
-//   - Handoff: body passed to translate invoker; cancel on Close
-type StreamDisposition int
-
-const (
-	// Consume: caller consumes and closes body.
-	Consume StreamDisposition = iota
-	// Handoff: body handed to translate layer; transport does not defer close.
-	Handoff
 )
 
 // Request is caller-controlled params for one upstream HTTP call.
 // Method defaults to http.MethodPost when empty. Auth, Content-Type, body by caller;
 // timeout and common headers by Call.
 type Request struct {
-	Client *http.Client
-	Method string
-	URL    string
-	Body   []byte
-	Header http.Header
-	// Stream only applies when gctx.IsStream.
-	Stream StreamDisposition
-
+	Client                  *http.Client
+	Method                  string
+	URL                     string
+	Body                    []byte
+	Header                  http.Header
 	OmitRequestBodyFromLogs bool
+}
+
+// Response owns one upstream HTTP response together with its attempt cancellation/cause handles.
+// It satisfies stream.UpstreamStream without introducing a dependency from upstream to stream.
+// Callers may invoke Close() or Response.Body.Close(); both are idempotent and cancel the attempt.
+type Response struct {
+	*http.Response
+	body          io.ReadCloser
+	attemptCtx    context.Context
+	attemptCancel context.CancelCauseFunc
+	stopFirstByte func()
+	closeOnce     sync.Once
+	closeErr      error
+}
+
+// NewResponse wraps an *http.Response with attempt cancellation/cause handles.
+func NewResponse(resp *http.Response, attemptCtx context.Context, attemptCancel context.CancelCauseFunc) *Response {
+	if attemptCtx == nil {
+		attemptCtx = context.Background()
+	}
+	r := &Response{
+		Response:      resp,
+		attemptCtx:    attemptCtx,
+		attemptCancel: attemptCancel,
+	}
+	if resp != nil && resp.Body != nil {
+		r.body = resp.Body
+		resp.Body = &closeHookReadCloser{reader: r.body, onClose: r.Close}
+	}
+	return r
+}
+
+func (r *Response) Read(p []byte) (int, error) {
+	if r == nil || r.body == nil {
+		return 0, io.EOF
+	}
+	return r.body.Read(p)
+}
+
+// Close closes the underlying body, stops the first-byte timer, and cancels the attempt context.
+func (r *Response) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.closeOnce.Do(func() {
+		if r.body != nil {
+			r.closeErr = r.body.Close()
+		}
+		if r.stopFirstByte != nil {
+			r.stopFirstByte()
+			r.stopFirstByte = nil
+		}
+		if r.attemptCancel != nil {
+			r.attemptCancel(nil)
+		}
+	})
+	return r.closeErr
+}
+
+// AttemptContext returns the per-attempt context carrying cancellation causes (e.g. first-byte or idle timeout).
+func (r *Response) AttemptContext() context.Context {
+	if r == nil || r.attemptCtx == nil {
+		return context.Background()
+	}
+	return r.attemptCtx
+}
+
+// CancelAttempt cancels the per-attempt context with cause (e.g. core.ErrStreamIdleTimeout).
+func (r *Response) CancelAttempt(cause error) {
+	if r == nil || r.attemptCancel == nil {
+		return
+	}
+	r.attemptCancel(cause)
+}
+
+// WrapBody wraps the transport body (e.g. for JoyCode double-wrapped SSE unwrapping)
+// while preserving idempotent Close and attempt cancellation/cause semantics.
+func (r *Response) WrapBody(wrap func(io.ReadCloser) io.ReadCloser) {
+	if r == nil || wrap == nil || r.body == nil {
+		return
+	}
+	r.body = wrap(r.body)
+	if r.Response != nil {
+		r.Response.Body = &closeHookReadCloser{reader: r.body, onClose: r.Close}
+	}
+}
+
+type closeHookReadCloser struct {
+	reader  io.Reader
+	onClose func() error
+}
+
+func (c *closeHookReadCloser) Read(p []byte) (int, error) {
+	return c.reader.Read(p)
+}
+
+func (c *closeHookReadCloser) Close() error {
+	if c.onClose != nil {
+		return c.onClose()
+	}
+	return nil
 }
 
 type httpStatusError struct {
@@ -53,10 +139,10 @@ func (e *httpStatusError) Error() string   { return e.message }
 func (e *httpStatusError) Code() int       { return e.code }
 func (e *httpStatusError) Retryable() bool { return false }
 
-// Call POSTs upstream until a successful *http.Response.
-// On success sets gctx.UpstreamResponse; body Close cancels attempt context.
-// status>=400: read body into gctx.UpstreamBody and return error.
-func Call(gctx *core.GatewayContext, req Request) (*http.Response, error) {
+// Call sends one upstream HTTP request and returns a *Response owning the attempt lifecycle.
+// On success sets gctx.UpstreamResponse to the underlying *http.Response.
+// status>=400: reads body into gctx.UpstreamBody, releases timers/context, and returns an error.
+func Call(gctx *core.GatewayContext, req Request) (*Response, error) {
 	if req.Client == nil {
 		return nil, fmt.Errorf("upstream call: nil http.Client")
 	}
@@ -81,14 +167,19 @@ func Call(gctx *core.GatewayContext, req Request) (*http.Response, error) {
 
 	singleCtx, singleCancel := context.WithCancelCause(gctx.Ctx)
 
+	// Use an attempt-local atomic flag so the timer goroutine never reads gctx.TTFT directly.
+	var firstByteStopped atomic.Bool
 	timer := time.AfterFunc(time.Duration(firstByteTimeout)*time.Millisecond, func() {
-		if gctx.TTFT == 0 {
+		if !firstByteStopped.Load() {
 			singleCancel(core.ErrGatewayFirstByteTimeout)
 		}
 	})
-	gctx.RegisterTTFTimer(func() {
-		timer.Stop()
-	})
+	stopFirstByte := func() {
+		if firstByteStopped.CompareAndSwap(false, true) {
+			timer.Stop()
+		}
+	}
+	gctx.RegisterTTFTimer(stopFirstByte)
 
 	method := req.Method
 	if method == "" {
@@ -101,7 +192,7 @@ func Call(gctx *core.GatewayContext, req Request) (*http.Response, error) {
 
 	httpReq, err := http.NewRequestWithContext(singleCtx, method, req.URL, bodyReader)
 	if err != nil {
-		timer.Stop()
+		stopFirstByte()
 		singleCancel(nil)
 		return nil, fmt.Errorf("create request: %w", err)
 	}
@@ -149,11 +240,11 @@ func Call(gctx *core.GatewayContext, req Request) (*http.Response, error) {
 	}
 	resp, err := req.Client.Do(httpReq)
 	if err != nil {
-		timer.Stop()
 		cause := context.Cause(singleCtx)
+		stopFirstByte()
 		singleCancel(nil)
 		if cause == core.ErrGatewayFirstByteTimeout {
-			return nil, fmt.Errorf("upstream request timeout (gateway policy active disconnect, first byte timeout): %w", err)
+			return nil, fmt.Errorf("upstream request timeout (gateway policy active disconnect, first byte timeout): %w (%v)", core.ErrGatewayFirstByteTimeout, err)
 		}
 		return nil, fmt.Errorf("upstream request: %w", err)
 	}
@@ -166,7 +257,7 @@ func Call(gctx *core.GatewayContext, req Request) (*http.Response, error) {
 	if resp.StatusCode >= 400 {
 		respBody, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		timer.Stop()
+		stopFirstByte()
 		singleCancel(nil)
 		gctx.UpstreamBody = respBody
 		if gctx.Sensitive {
@@ -185,14 +276,6 @@ func Call(gctx *core.GatewayContext, req Request) (*http.Response, error) {
 	}
 
 	if gctx.IsStream {
-		idleTimeout := 0
-		if gctx.Policy != nil && gctx.Policy.InvocationPolicy != nil && gctx.Policy.InvocationPolicy.RetryPolicy != nil {
-			idleTimeout = gctx.Policy.InvocationPolicy.RetryPolicy.IdleTimeout
-		}
-		if idleTimeout > 0 {
-			resp.Body = llm.WrapIdleTimeoutReader(resp.Body, time.Duration(idleTimeout)*time.Millisecond, func() { singleCancel(nil) })
-		}
-
 		contentType := resp.Header.Get("Content-Type")
 		if !strings.Contains(strings.ToLower(contentType), "text/event-stream") {
 			originalBody := resp.Body
@@ -212,7 +295,7 @@ func Call(gctx *core.GatewayContext, req Request) (*http.Response, error) {
 				}
 				body := append(bytes.Clone(firstLine), rest...)
 				originalBody.Close()
-				timer.Stop()
+				stopFirstByte()
 				singleCancel(nil)
 				gctx.UpstreamBody = body
 				if isRequestBodyTooLargeResponse(body) {
@@ -236,35 +319,15 @@ func Call(gctx *core.GatewayContext, req Request) (*http.Response, error) {
 		}
 	}
 
-	// Success: body owned by caller; Close stops first-byte timer and cancels attempt.
-	resp.Body = &cancelReadCloser{
-		ReadCloser: resp.Body,
-		onClose: func() {
-			timer.Stop()
-			singleCancel(nil)
-		},
-	}
-	return resp, nil
+	wrapped := NewResponse(resp, singleCtx, singleCancel)
+	wrapped.stopFirstByte = stopFirstByte
+	return wrapped, nil
 }
 
 func isRequestBodyTooLargeResponse(body []byte) bool {
 	message := strings.ToLower(string(body))
 	return strings.Contains(message, "content length exceeded") &&
 		strings.Contains(message, "bytes")
-}
-
-type cancelReadCloser struct {
-	io.ReadCloser
-	onClose func()
-}
-
-func (c *cancelReadCloser) Close() error {
-	err := c.ReadCloser.Close()
-	if c.onClose != nil {
-		c.onClose()
-		c.onClose = nil
-	}
-	return err
 }
 
 const maxSSEProbeLineSize = 4096

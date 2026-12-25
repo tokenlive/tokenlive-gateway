@@ -202,8 +202,8 @@ func TestGeminiProvider_Interactions_AllOps(t *testing.T) {
 				if gctx.Tags["interaction_status"] != "completed" {
 					t.Fatalf("Tags[interaction_status] = %q, want completed", gctx.Tags["interaction_status"])
 				}
-				if gctx.Tags["interaction_terminal_sent"] != "true" {
-					t.Fatalf("Tags[interaction_terminal_sent] = %q, want true", gctx.Tags["interaction_terminal_sent"])
+				if !gctx.Delivery.Completed {
+					t.Fatalf("Delivery.Completed = false, want true")
 				}
 				if gctx.InputTokens != 13 || gctx.OutputTokens != 11 || gctx.CachedTokens != 2 {
 					t.Fatalf("unexpected usage: in=%d out=%d cached=%d", gctx.InputTokens, gctx.OutputTokens, gctx.CachedTokens)
@@ -265,8 +265,8 @@ func TestGeminiProvider_Interactions_AllOps(t *testing.T) {
 		if gctx.Tags["interaction_status"] != "completed" {
 			t.Fatalf("Tags[interaction_status] = %q, want completed", gctx.Tags["interaction_status"])
 		}
-		if gctx.Tags["interaction_terminal_sent"] != "true" {
-			t.Fatalf("Tags[interaction_terminal_sent] = %q, want true", gctx.Tags["interaction_terminal_sent"])
+		if !gctx.Delivery.Completed {
+			t.Fatalf("Delivery.Completed = false, want true")
 		}
 	})
 
@@ -304,8 +304,8 @@ func TestGeminiProvider_Interactions_AllOps(t *testing.T) {
 		if gctx.Tags["interaction_status"] != "cancelled" {
 			t.Fatalf("Tags[interaction_status] = %q, want cancelled", gctx.Tags["interaction_status"])
 		}
-		if gctx.Tags["interaction_terminal_sent"] != "true" {
-			t.Fatalf("Tags[interaction_terminal_sent] = %q, want true", gctx.Tags["interaction_terminal_sent"])
+		if !gctx.Delivery.Completed {
+			t.Fatalf("Delivery.Completed = false, want true")
 		}
 	})
 
@@ -427,8 +427,8 @@ func TestGeminiProvider_Interactions_SSEObserver(t *testing.T) {
 		if gctx.Tags["interaction_id"] != "int_stream_1" {
 			t.Fatalf("Tags[interaction_id] = %q, want int_stream_1", gctx.Tags["interaction_id"])
 		}
-		if gctx.Tags["interaction_terminal_sent"] != "true" {
-			t.Fatalf("Tags[interaction_terminal_sent] = %q, want true", gctx.Tags["interaction_terminal_sent"])
+		if !gctx.Delivery.Completed {
+			t.Fatalf("Delivery.Completed = false, want true")
 		}
 		if gctx.Tags["interaction_status"] != "completed" {
 			t.Fatalf("Tags[interaction_status] = %q, want completed", gctx.Tags["interaction_status"])
@@ -488,8 +488,8 @@ func TestGeminiProvider_Interactions_SSEObserver(t *testing.T) {
 		if err := p.Invoke(gctx); err != nil {
 			t.Fatalf("Invoke: %v", err)
 		}
-		if gctx.Tags["interaction_terminal_sent"] != "true" {
-			t.Fatalf("Tags[interaction_terminal_sent] = %q, want true", gctx.Tags["interaction_terminal_sent"])
+		if !gctx.Delivery.Completed {
+			t.Fatalf("Delivery.Completed = false, want true")
 		}
 		if gctx.Tags["interaction_status"] != "failed" {
 			t.Fatalf("Tags[interaction_status] = %q, want failed", gctx.Tags["interaction_status"])
@@ -524,8 +524,8 @@ func TestGeminiProvider_Interactions_SSEObserver(t *testing.T) {
 		if err := p.Invoke(gctx); err != nil {
 			t.Fatalf("Invoke: %v", err)
 		}
-		if gctx.Tags["interaction_terminal_sent"] != "true" {
-			t.Fatalf("Tags[interaction_terminal_sent] = %q, want true", gctx.Tags["interaction_terminal_sent"])
+		if !gctx.Delivery.Completed {
+			t.Fatalf("Delivery.Completed = false, want true")
 		}
 		if gctx.Tags["interaction_status"] != "cancelled" {
 			t.Fatalf("Tags[interaction_status] = %q, want cancelled", gctx.Tags["interaction_status"])
@@ -580,8 +580,8 @@ func TestGeminiProvider_Interactions_SSEObserver(t *testing.T) {
 		if gctx.Tags["interaction_id"] != "int_1" {
 			t.Fatalf("Tags[interaction_id] = %q, want int_1", gctx.Tags["interaction_id"])
 		}
-		if gctx.Tags["interaction_terminal_sent"] != "true" {
-			t.Fatalf("Tags[interaction_terminal_sent] = %q, want true", gctx.Tags["interaction_terminal_sent"])
+		if !gctx.Delivery.Completed {
+			t.Fatalf("Delivery.Completed = false, want true")
 		}
 	})
 

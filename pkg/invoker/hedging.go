@@ -262,13 +262,26 @@ func (hi *HedgingInvoker) Invoke(gctx *core.GatewayContext) error {
 	gctx.UpstreamBody = winnerGctx.UpstreamBody
 	gctx.UpstreamError = winnerGctx.UpstreamError
 	gctx.TTFT = winnerGctx.TTFT
+	gctx.Delivery = winnerGctx.Delivery
 	gctx.InputTokens = winnerGctx.InputTokens
 	gctx.OutputTokens = winnerGctx.OutputTokens
 	gctx.CachedTokens = winnerGctx.CachedTokens
 	gctx.CacheCreationTokens = winnerGctx.CacheCreationTokens
+	gctx.UsageObserved = winnerGctx.UsageObserved
 	gctx.TransmittedChars = winnerGctx.TransmittedChars
 	gctx.Cost = winnerGctx.Cost
 	gctx.Response = winnerGctx.Response
+	if winnerGctx.InteractionID != "" {
+		gctx.InteractionID = winnerGctx.InteractionID
+	}
+	if len(winnerGctx.Tags) > 0 {
+		if gctx.Tags == nil {
+			gctx.Tags = make(map[string]string, len(winnerGctx.Tags))
+		}
+		for k, v := range winnerGctx.Tags {
+			gctx.Tags[k] = v
+		}
+	}
 
 	return winnerGctx.UpstreamError
 }
@@ -329,9 +342,9 @@ func (hi *HedgingInvoker) invokeSub(
 		}
 	}()
 	hw := &hedgingWriter{
-		ResponseWriter: session.mainWriter,
-		owner:          session,
-		childCtx:       ctx,
+		owner:    session,
+		childCtx: ctx,
+		header:   make(http.Header),
 	}
 
 	// Clone request context with cancellable childCtx
@@ -484,14 +497,33 @@ func (s *hedgingSession) claimWinner(childGctx *core.GatewayContext) {
 }
 
 // hedgingWriter intercepts sub-call writes to the client ResponseWriter.
+// Each sub-call owns an isolated header map so concurrent losers never race on mainWriter.Header().
 type hedgingWriter struct {
-	http.ResponseWriter
 	owner         *hedgingSession
 	childCtx      context.Context
 	childGctx     *core.GatewayContext
 	mu            sync.Mutex
+	header        http.Header
+	statusCode    int
 	isWinner      bool
 	headerWritten bool
+}
+
+func (hw *hedgingWriter) Header() http.Header {
+	hw.mu.Lock()
+	defer hw.mu.Unlock()
+	if hw.header == nil {
+		hw.header = make(http.Header)
+	}
+	return hw.header
+}
+
+func (hw *hedgingWriter) WriteHeader(statusCode int) {
+	hw.mu.Lock()
+	defer hw.mu.Unlock()
+	if hw.statusCode == 0 {
+		hw.statusCode = statusCode
+	}
 }
 
 // Write claims the race on first write, then forwards to the main writer.
@@ -521,17 +553,27 @@ func (hw *hedgingWriter) Write(p []byte) (int, error) {
 	hw.owner.mu.Unlock()
 
 	if !hw.headerWritten {
-		for k, vv := range hw.ResponseWriter.Header() {
+		mainHeader := hw.owner.mainWriter.Header()
+		for k, vv := range hw.header {
+			mainHeader.Del(k)
 			for _, v := range vv {
-				hw.owner.mainWriter.Header().Add(k, v)
+				mainHeader.Add(k, v)
 			}
 		}
-		// Default SSE headers for streaming
-		hw.owner.mainWriter.Header().Set("Content-Type", "text/event-stream")
-		hw.owner.mainWriter.Header().Set("Cache-Control", "no-cache")
-		hw.owner.mainWriter.Header().Set("Connection", "keep-alive")
-
-		hw.owner.mainWriter.WriteHeader(http.StatusOK)
+		if mainHeader.Get("Content-Type") == "" {
+			mainHeader.Set("Content-Type", "text/event-stream")
+		}
+		if mainHeader.Get("Cache-Control") == "" {
+			mainHeader.Set("Cache-Control", "no-cache")
+		}
+		if mainHeader.Get("Connection") == "" {
+			mainHeader.Set("Connection", "keep-alive")
+		}
+		statusCode := hw.statusCode
+		if statusCode == 0 {
+			statusCode = http.StatusOK
+		}
+		hw.owner.mainWriter.WriteHeader(statusCode)
 		hw.headerWritten = true
 	}
 

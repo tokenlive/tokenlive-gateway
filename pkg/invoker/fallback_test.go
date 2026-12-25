@@ -86,6 +86,9 @@ func TestFallbackRequestEntryStopsAtNonDegradableErrors(t *testing.T) {
 			pipe := &core.Pipeline{Invoker: fallbackCall(func(g *core.GatewayContext) error {
 				calls++
 				g.FatalErr, g.TTFT = tc.fatal, tc.ttft
+				if tc.ttft > 0 {
+					g.Delivery.Committed = true
+				}
 				return tc.err
 			})}
 			err := core.NewFallbackInvoker(pipe).Invoke(g)

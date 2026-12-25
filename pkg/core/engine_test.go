@@ -2860,31 +2860,42 @@ func TestEngine_GeminiInteractions_StreamPrematureEOFVsBackground(t *testing.T) 
 		"gemini-2.5-flash": {{ID: "ep-1", Provider: "gemini", Model: "gemini-2.5-flash"}},
 	}
 
-	t.Run("non-background stream without terminal tag emits SSE error frame", func(t *testing.T) {
+	t.Run("non-background stream premature EOF error seen by Outbound and emits SSE error frame", func(t *testing.T) {
 		ss := newMockStateStore()
+		var observedErr error
 		prov := &funcInteractionsProvider{
 			name: "gemini",
 			invoke: func(gctx *GatewayContext) error {
 				gctx.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 				gctx.ResponseWriter.WriteHeader(http.StatusOK)
 				_, _ = gctx.ResponseWriter.Write([]byte("event: interaction.created\ndata: {\"event_type\":\"interaction.created\"}\n\n"))
-				gctx.TriggerFirstByte()
-				return nil
+				gctx.MarkCommitted()
+				return ErrStreamPrematureEOF
 			},
 		}
 		engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+		for _, p := range engine.pipelines {
+			p.OutboundFilters = append(p.OutboundFilters, &funcOutboundFilter{
+				name: "capture",
+				fn: func(gctx *GatewayContext) error {
+					observedErr = gctx.Err
+					return nil
+				},
+			})
+		}
 
 		req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", strings.NewReader(`{"model":"gemini-2.5-flash","input":"hi","stream":true,"background":false}`))
 		rec := httptest.NewRecorder()
 		engine.HandleRequest(rec, req)
 
+		assert.ErrorIs(t, observedErr, ErrStreamPrematureEOF)
 		assert.Equal(t, http.StatusOK, rec.Code)
 		body := rec.Body.String()
 		assert.Contains(t, body, "event: error\n")
 		assert.Contains(t, body, `"event_type":"error"`)
 	})
 
-	t.Run("background stream without terminal tag does not emit premature EOF error", func(t *testing.T) {
+	t.Run("background stream without terminal event does not emit premature EOF error", func(t *testing.T) {
 		ss := newMockStateStore()
 		prov := &funcInteractionsProvider{
 			name: "gemini",
@@ -2892,7 +2903,7 @@ func TestEngine_GeminiInteractions_StreamPrematureEOFVsBackground(t *testing.T) 
 				gctx.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 				gctx.ResponseWriter.WriteHeader(http.StatusOK)
 				_, _ = gctx.ResponseWriter.Write([]byte("event: interaction.created\ndata: {\"event_type\":\"interaction.created\"}\n\n"))
-				gctx.TriggerFirstByte()
+				gctx.MarkCommitted()
 				return nil
 			},
 		}
@@ -2908,7 +2919,7 @@ func TestEngine_GeminiInteractions_StreamPrematureEOFVsBackground(t *testing.T) 
 		assert.NotContains(t, body, "event: error")
 	})
 
-	t.Run("non-background stream with terminal tag succeeds cleanly", func(t *testing.T) {
+	t.Run("non-background stream with terminal event succeeds cleanly", func(t *testing.T) {
 		ss := newMockStateStore()
 		prov := &funcInteractionsProvider{
 			name: "gemini",
@@ -2916,8 +2927,8 @@ func TestEngine_GeminiInteractions_StreamPrematureEOFVsBackground(t *testing.T) 
 				gctx.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 				gctx.ResponseWriter.WriteHeader(http.StatusOK)
 				_, _ = gctx.ResponseWriter.Write([]byte("event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\"}\n\n"))
-				gctx.TriggerFirstByte()
-				gctx.Tags["interaction_terminal_sent"] = "true"
+				gctx.MarkCommitted()
+				gctx.Delivery.Completed = true
 				return nil
 			},
 		}
@@ -2930,7 +2941,90 @@ func TestEngine_GeminiInteractions_StreamPrematureEOFVsBackground(t *testing.T) 
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.NotContains(t, rec.Body.String(), "event: error")
 	})
+
+	t.Run("terminal error already delivered suppresses duplicate SSE frame", func(t *testing.T) {
+		ss := newMockStateStore()
+		var observedErr error
+		prov := &funcInteractionsProvider{
+			name: "gemini",
+			invoke: func(gctx *GatewayContext) error {
+				gctx.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+				gctx.ResponseWriter.WriteHeader(http.StatusOK)
+				_, _ = gctx.ResponseWriter.Write([]byte("event: error\ndata: {\"error\":\"already sent\"}\n\n"))
+				gctx.MarkCommitted()
+				gctx.Delivery.TerminalErrorDelivered = true
+				return errors.New("upstream error event")
+			},
+		}
+		engine := newGeminiInteractionsTestEngine(t, ss, endpoints, prov)
+		for _, p := range engine.pipelines {
+			p.OutboundFilters = append(p.OutboundFilters, &funcOutboundFilter{
+				name: "capture",
+				fn: func(gctx *GatewayContext) error {
+					observedErr = gctx.Err
+					return nil
+				},
+			})
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", strings.NewReader(`{"model":"gemini-2.5-flash","input":"hi","stream":true}`))
+		rec := httptest.NewRecorder()
+		engine.HandleRequest(rec, req)
+
+		assert.Error(t, observedErr)
+		assert.Equal(t, 1, strings.Count(rec.Body.String(), "event: error"))
+	})
 }
+
+func TestEngine_NonStreamErrorAfterTriggerFirstByteWritesJSONNotSSE(t *testing.T) {
+	provider := &funcResponsesProvider{
+		name: "openai",
+		fn: func(gctx *GatewayContext) error {
+			gctx.TriggerFirstByte()
+			return errors.New("parse response: invalid JSON")
+		},
+	}
+	pipe := &Pipeline{
+		Name:         "responses",
+		RequestTypes: []RequestType{RequestTypeResponses},
+		Invoker: &mockResponsesInvoker{
+			provider: provider,
+			endpoint: &Endpoint{ID: "ep-1", Provider: "openai", Model: "gpt-4", RequestTypes: []RequestType{RequestTypeResponses}},
+		},
+	}
+	engine := newTestEngine(map[string]*Pipeline{"responses": pipe})
+	engine.logger = zap.NewNop()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4","input":"hi","stream":false}`))
+	rec := httptest.NewRecorder()
+	engine.HandleRequest(rec, req)
+
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+	assert.NotContains(t, rec.Body.String(), "event: response.done")
+}
+
+type funcResponsesProvider struct {
+	name string
+	fn   func(*GatewayContext) error
+}
+
+func (p *funcResponsesProvider) Name() string                  { return p.name }
+func (p *funcResponsesProvider) Type() ProviderType            { return ProviderOpenAI }
+func (p *funcResponsesProvider) RequestTypes() []RequestType   { return []RequestType{RequestTypeResponses} }
+func (p *funcResponsesProvider) HealthCheck(context.Context) error { return nil }
+func (p *funcResponsesProvider) ValidateConfig() error         { return nil }
+func (p *funcResponsesProvider) Invoke(gctx *GatewayContext) error { return p.fn(gctx) }
+
+type funcOutboundFilter struct {
+	name string
+	fn   func(*GatewayContext) error
+}
+
+func (f *funcOutboundFilter) Name() string                        { return f.name }
+func (f *funcOutboundFilter) Order() int                          { return 10 }
+func (f *funcOutboundFilter) Criticality() FilterCriticality      { return BestEffort }
+func (f *funcOutboundFilter) OnResponse(gctx *GatewayContext) error { return f.fn(gctx) }
 
 type deleteErrStateStore struct {
 	StateStore

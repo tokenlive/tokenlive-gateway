@@ -345,35 +345,19 @@ func (e *Engine) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 6. Write response
-	// Detect streams that started (TTFT>0) but never emitted a protocol completion frame.
-	// Responses uses response_completed_sent; Messages uses message_stop_sent.
-	if gctx.Err == nil && gctx.IsStream && gctx.TTFT > 0 {
-		switch gctx.RequestType {
-		case RequestTypeResponses:
-			if gctx.GetTagValue("response_completed_sent") != "true" {
-				gctx.Err = fmt.Errorf("upstream stream closed prematurely without completion event")
-			}
-		case RequestTypeMessages:
-			if gctx.GetTagValue("message_stop_sent") != "true" {
-				gctx.Err = fmt.Errorf("upstream stream closed prematurely without completion event")
-			}
-		case RequestTypeGeminiInteractions:
-			if !gctx.InteractionBackground && gctx.GetTagValue("interaction_terminal_sent") != "true" {
-				gctx.Err = fmt.Errorf("upstream stream closed prematurely without completion event")
-			}
-		}
-	}
-
 	if gctx.Err != nil {
-		// If first byte already sent, cannot append JSON error at stream tail (would cause malformed response)
-		if gctx.TTFT > 0 {
+		// If the response is already committed, cannot append JSON error at stream tail (would cause malformed response).
+		if gctx.Delivery.Committed {
+			if gctx.Delivery.TerminalErrorDelivered {
+				return
+			}
 			gctx.Logger(e.logger).Error("stream reading interrupted, connection silently closed", zap.Error(gctx.Err))
 			if gctx.RequestType == RequestTypeResponses {
-				respID := gctx.GetTagValue("response_id")
+				respID := gctx.Delivery.ResponseID
 				if respID == "" {
 					respID = "resp_err_interrupted"
 				}
-				modelName := gctx.GetTagValue("response_model")
+				modelName := gctx.Delivery.ResponseModel
 				if modelName == "" {
 					modelName = gctx.Model
 				}

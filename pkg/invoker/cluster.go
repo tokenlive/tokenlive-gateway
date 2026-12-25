@@ -371,8 +371,8 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 			return err
 		}
 
-		// Stream already sent first byte: no retry
-		if gctx.TTFT > 0 {
+		// Response already committed downstream: no retry
+		if gctx.Delivery.Committed {
 			return err
 		}
 

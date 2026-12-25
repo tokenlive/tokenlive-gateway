@@ -206,11 +206,45 @@ func TestAnthropicResponsesInvoker_Stream(t *testing.T) {
 	if gctx.TTFT <= 0 {
 		t.Error("expected TTFT > 0")
 	}
-	if gctx.Tags["response_completed_sent"] != "true" {
-		t.Error("response_completed_sent tag should be set")
+	if !gctx.Delivery.Completed {
+		t.Error("Delivery.Completed should be set")
 	}
-	if gctx.Tags["response_id"] != "resp_S1" {
-		t.Errorf("response_id tag = %v", gctx.Tags["response_id"])
+	if gctx.Delivery.ResponseID != "resp_S1" {
+		t.Errorf("Delivery.ResponseID = %v", gctx.Delivery.ResponseID)
+	}
+}
+
+func TestAnthropicResponsesInvoker_StreamErrorEventMarksTerminalErrorDeliveredAndReturnsError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_err\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":5}}}\n\n"))
+		_, _ = w.Write([]byte("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"upstream overloaded\"}}\n\n"))
+	}))
+	defer server.Close()
+
+	p := NewAnthropicProvider("anthropic", server.URL, "sk-ant-test", nil)
+	rec := httptest.NewRecorder()
+	gctx := &core.GatewayContext{
+		Ctx:            context.Background(),
+		Request:        httptest.NewRequest(http.MethodPost, "/v1/responses", nil),
+		RequestType:    core.RequestTypeResponses,
+		Model:          "claude-sonnet-4-20250514",
+		OriginalModel:  "claude-sonnet-4",
+		RawBody:        []byte(`{"model":"claude-sonnet-4","input":"hi","stream":true}`),
+		IsStream:       true,
+		ResponseWriter: rec,
+		StartTime:      time.Now(),
+	}
+
+	err := p.Invoke(gctx)
+	if err == nil || !strings.Contains(err.Error(), "upstream overloaded") {
+		t.Fatalf("expected upstream error, got %v", err)
+	}
+	if !gctx.Delivery.Committed || !gctx.Delivery.TerminalErrorDelivered || gctx.Delivery.Completed {
+		t.Fatalf("unexpected delivery state: %+v", gctx.Delivery)
+	}
+	if !strings.Contains(rec.Body.String(), "response.failed") {
+		t.Fatalf("expected response.failed event in body:\n%s", rec.Body.String())
 	}
 }
 

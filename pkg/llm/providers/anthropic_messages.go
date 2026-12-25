@@ -6,6 +6,7 @@ import (
 
 	"github.com/tokenlive/tokenlive-gateway/pkg/core"
 	"github.com/tokenlive/tokenlive-gateway/pkg/llm"
+	"github.com/tokenlive/tokenlive-gateway/pkg/llm/stream"
 	"github.com/tokenlive/tokenlive-gateway/pkg/llm/upstream"
 )
 
@@ -59,16 +60,15 @@ func (i *anthropicMessagesInvoker) Invoke(gctx *core.GatewayContext, p core.Prov
 		URL:                     endpoint,
 		Body:                    body,
 		Header:                  h,
-		Stream:                  upstream.Consume,
 		OmitRequestBodyFromLogs: promptApplied,
 	})
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
 
 	if gctx.IsStream {
-		return ap.handleMessagesStream(gctx, resp)
+		return stream.RelayPassthrough(gctx, resp)
 	}
-	return ap.handleMessagesNonStream(gctx, resp)
+	defer resp.Close()
+	return ap.handleMessagesNonStream(gctx, resp.Response)
 }

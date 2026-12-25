@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/tokenlive/tokenlive-gateway/pkg/core"
+	"github.com/tokenlive/tokenlive-gateway/pkg/llm/stream"
+	"github.com/tokenlive/tokenlive-gateway/pkg/llm/upstream"
 )
 
 func TestJoyCodeReasoningHistoryPresence(t *testing.T) {
@@ -195,8 +197,8 @@ func TestJoyCodeResponses_ChatOnlyEndpointStreamsTranslatedCompletion(t *testing
 	if strings.Count(w.Body.String(), "event: response.completed\n") != 1 || !strings.HasSuffix(w.Body.String(), "data: [DONE]\n\n") {
 		t.Fatalf("missing stream completion: %s", w.Body.String())
 	}
-	if gctx.Tags["response_completed_sent"] != "true" || gctx.Tags["response_id"] != "resp_joy-stream" {
-		t.Fatalf("stream tags = %v", gctx.Tags)
+	if !gctx.Delivery.Completed || gctx.Delivery.ResponseID != "resp_joy-stream" {
+		t.Fatalf("stream delivery = %+v", gctx.Delivery)
 	}
 	if gctx.InputTokens != 7 || gctx.OutputTokens != 3 {
 		t.Fatalf("tail usage = (%d, %d)", gctx.InputTokens, gctx.OutputTokens)
@@ -316,8 +318,8 @@ func TestJoyCodeResponses_NativeStreamUnwrapsDoubleWrappedSSE(t *testing.T) {
 	if !strings.Contains(body, "event: response.completed") {
 		t.Fatalf("missing completion event: %s", body)
 	}
-	if gctx.Tags["response_completed_sent"] != "true" {
-		t.Fatalf("response_completed_sent tag not set: %v", gctx.Tags)
+	if !gctx.Delivery.Completed {
+		t.Fatalf("Delivery.Completed not set: %+v", gctx.Delivery)
 	}
 	if gctx.InputTokens != 3 || gctx.OutputTokens != 2 {
 		t.Fatalf("usage = (%d, %d)", gctx.InputTokens, gctx.OutputTokens)
@@ -475,8 +477,8 @@ func TestJoyCodeResponses_ClaudeStreamUsesMessagesToResponses(t *testing.T) {
 		if !strings.Contains(body, "event: response.completed") {
 			t.Fatalf("missing Responses completion: %s", body)
 		}
-		if gctx.Tags["response_completed_sent"] != "true" {
-			t.Fatalf("response_completed_sent tag not set: %v", gctx.Tags)
+		if !gctx.Delivery.Completed {
+			t.Fatalf("Delivery.Completed not set: %+v", gctx.Delivery)
 		}
 	}
 
@@ -706,8 +708,7 @@ func TestJoyCode_HandleAnthropicStreamToOpenAI(t *testing.T) {
 		IsStream:       true,
 	}
 
-	p := &JoyCodeProvider{name: "test-joycode"}
-	if err := p.handleAnthropicStreamToOpenAI(gctx, httpResp); err != nil {
+	if err := stream.RelayTranslated(gctx, upstream.NewResponse(httpResp, nil, nil), newMessagesToChatCodec(gctx.Model)); err != nil {
 		t.Fatalf("handleAnthropicStreamToOpenAI failed: %v", err)
 	}
 
@@ -756,8 +757,7 @@ func TestJoyCode_HandleAnthropicStreamToOpenAI_Tools(t *testing.T) {
 		Model:          "claude-3-5-sonnet",
 		IsStream:       true,
 	}
-	p := &JoyCodeProvider{name: "test-joycode"}
-	if err := p.handleAnthropicStreamToOpenAI(gctx, &http.Response{Body: io.NopCloser(strings.NewReader(sseContent))}); err != nil {
+	if err := stream.RelayTranslated(gctx, upstream.NewResponse(&http.Response{Body: io.NopCloser(strings.NewReader(sseContent))}, nil, nil), newMessagesToChatCodec(gctx.Model)); err != nil {
 		t.Fatalf("stream tools: %v", err)
 	}
 
@@ -1070,8 +1070,7 @@ func TestJoyCode_HandleAnthropicStreamToOpenAI_CacheZeroInputAndDelta(t *testing
 
 		rec := httptest.NewRecorder()
 		gctx := &core.GatewayContext{Ctx: context.Background(), ResponseWriter: rec, Model: "claude-3-5-sonnet", IsStream: true}
-		p := &JoyCodeProvider{name: "test-joycode"}
-		if err := p.handleAnthropicStreamToOpenAI(gctx, &http.Response{Body: io.NopCloser(strings.NewReader(sseContent))}); err != nil {
+		if err := stream.RelayTranslated(gctx, upstream.NewResponse(&http.Response{Body: io.NopCloser(strings.NewReader(sseContent))}, nil, nil), newMessagesToChatCodec(gctx.Model)); err != nil {
 			t.Fatalf("handleAnthropicStreamToOpenAI failed: %v", err)
 		}
 		if gctx.InputTokens != 1000 || gctx.CachedTokens != 1000 || gctx.OutputTokens != 20 {
@@ -1087,8 +1086,7 @@ func TestJoyCode_HandleAnthropicStreamToOpenAI_CacheZeroInputAndDelta(t *testing
 
 		rec := httptest.NewRecorder()
 		gctx := &core.GatewayContext{Ctx: context.Background(), ResponseWriter: rec, Model: "claude-3-5-sonnet", IsStream: true}
-		p := &JoyCodeProvider{name: "test-joycode"}
-		if err := p.handleAnthropicStreamToOpenAI(gctx, &http.Response{Body: io.NopCloser(strings.NewReader(sseContent))}); err != nil {
+		if err := stream.RelayTranslated(gctx, upstream.NewResponse(&http.Response{Body: io.NopCloser(strings.NewReader(sseContent))}, nil, nil), newMessagesToChatCodec(gctx.Model)); err != nil {
 			t.Fatalf("handleAnthropicStreamToOpenAI failed: %v", err)
 		}
 		if gctx.InputTokens != 170 || gctx.CachedTokens != 100 || gctx.CacheCreationTokens != 50 || gctx.OutputTokens != 7 {

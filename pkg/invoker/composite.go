@@ -116,13 +116,13 @@ func (r *SmartRouter) invokeDeterministic(g *core.GatewayContext, pipe *core.Pip
 		committed := req.Stream && writer.committed.Load()
 		if req.Stream {
 			g.TTFT = child.TTFT
+			g.Delivery = child.Delivery
 			g.TransmittedChars = child.TransmittedChars
 			for key, value := range child.Tags {
 				g.Tags[key] = value
 			}
-			// Engine uses TTFT to protect already committed streams from JSON writes.
-			if committed && g.TTFT == 0 {
-				g.TTFT = time.Nanosecond
+			if committed {
+				g.Delivery.Committed = true
 			}
 		}
 		if err == nil || committed {

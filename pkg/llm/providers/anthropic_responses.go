@@ -9,7 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/tokenlive/tokenlive-gateway/pkg/core"
-	"github.com/tokenlive/tokenlive-gateway/pkg/llm"
+	"github.com/tokenlive/tokenlive-gateway/pkg/llm/stream"
 	"github.com/tokenlive/tokenlive-gateway/pkg/llm/translate"
 	"github.com/tokenlive/tokenlive-gateway/pkg/llm/upstream"
 )
@@ -57,18 +57,12 @@ func (i *anthropicResponsesInvoker) Invoke(gctx *core.GatewayContext, p core.Pro
 	}
 	h.Set("anthropic-version", "2023-06-01")
 
-	streamMode := upstream.Consume
-	if gctx.IsStream {
-		streamMode = upstream.Handoff
-	}
-
 	body, promptApplied := applyPromptOverride(gctx.SelectedEndpoint, dialectProtocolAnthropic, req.Body)
 	resp, err := upstream.Call(gctx, upstream.Request{
 		Client:                  ap.client,
 		URL:                     endpoint,
 		Body:                    body,
 		Header:                  h,
-		Stream:                  streamMode,
 		OmitRequestBodyFromLogs: promptApplied,
 	})
 	if err != nil {
@@ -77,10 +71,9 @@ func (i *anthropicResponsesInvoker) Invoke(gctx *core.GatewayContext, p core.Pro
 
 	// 3. Translate response Messages -> Responses.
 	if gctx.IsStream {
-		// Handoff: handleAnthropicResponsesStream owns and closes the body.
-		return handleAnthropicResponsesStream(gctx, resp)
+		return relayAnthropicResponsesStream(gctx, resp)
 	}
-	defer resp.Body.Close()
+	defer resp.Close()
 
 	body, err = io.ReadAll(resp.Body)
 	if err != nil {
@@ -128,79 +121,11 @@ func enrichAnthropicError(err error, upstreamBody []byte) error {
 	return fmt.Errorf("upstream error: status %d, body: %s", status, string(converted))
 }
 
-// handleAnthropicResponsesStream converts upstream Anthropic Messages SSE into
-// Responses SSE events, writing them directly to the client. Token stats are
-// written to gctx from the normalized translation side channel.
-func handleAnthropicResponsesStream(gctx *core.GatewayContext, resp *http.Response) error {
-	defer resp.Body.Close()
-
-	gctx.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
-	gctx.ResponseWriter.Header().Set("Cache-Control", "no-cache")
-	gctx.ResponseWriter.Header().Set("Connection", "keep-alive")
-	gctx.ResponseWriter.WriteHeader(http.StatusOK)
-
-	flusher, hasFlusher := gctx.ResponseWriter.(http.Flusher)
-
-	parser := llm.NewSSEParser()
-	stream := translate.NewMessagesToResponsesStream(responsesReplyModel(gctx))
-	buf := make([]byte, 4096)
-
-	for {
-		n, err := resp.Body.Read(buf)
-		if n > 0 {
-			gctx.TriggerFirstByte()
-
-			events := parser.Feed(buf[:n])
-			for _, ev := range events {
-				if ev.Done {
-					continue // Anthropic sends no [DONE]; guard against compat proxies
-				}
-
-				out, meta := stream.FeedJSON(ev.Data)
-				gctx.MergeUsage(meta.TokenUsage)
-				gctx.TransmittedChars += meta.TransmittedChars
-
-				if gctx.Tags == nil {
-					gctx.Tags = make(map[string]string)
-				}
-				if gctx.Tags["response_id"] == "" && stream.ResponseID() != "" {
-					gctx.Tags["response_id"] = stream.ResponseID()
-				}
-				if gctx.Tags["response_model"] == "" {
-					gctx.Tags["response_model"] = responsesReplyModel(gctx)
-				}
-
-				for _, oe := range out {
-					if werr := writeSSEEvent(gctx.ResponseWriter, oe.Event, oe.Data); werr != nil {
-						return werr
-					}
-				}
-				if hasFlusher {
-					flusher.Flush()
-				}
-
-				if meta.EmitDone {
-					// A terminal response event (completed/failed) was emitted above,
-					// so engine's premature-close detector must stay quiet.
-					gctx.Tags["response_completed_sent"] = "true"
-					_ = writeSSEData(gctx.ResponseWriter, []byte("[DONE]"))
-					if hasFlusher {
-						flusher.Flush()
-					}
-					return nil
-				}
-			}
-		}
-
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return fmt.Errorf("read upstream stream: %w", err)
-		}
-	}
-
-	// EOF without message_stop: response_completed_sent stays unset so the engine
-	// flags the stream as prematurely closed and appends a failed event.
-	return nil
+func relayAnthropicResponsesStream(gctx *core.GatewayContext, src stream.UpstreamStream) error {
+	return stream.RelayTranslated(
+		gctx,
+		src,
+		newMessagesToResponsesCodec(responsesReplyModel(gctx)),
+		stream.WithRequireTerminal(true),
+	)
 }

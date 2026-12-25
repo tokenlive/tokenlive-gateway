@@ -19,6 +19,25 @@ var ErrGatewayFirstByteTimeout = errors.New("gateway policy timeout: first byte 
 // It is not an upstream provider failure and must not affect retry or circuit-breaker health.
 var ErrClientDisconnected = errors.New("client disconnected")
 
+// ErrStreamIdleTimeout indicates that the upstream stream produced no bytes within IdleTimeout while reading.
+var ErrStreamIdleTimeout = errors.New("stream read idle timeout")
+
+// ErrStreamPrematureEOF indicates that a committed stream reached EOF without a protocol terminal event.
+var ErrStreamPrematureEOF = errors.New("upstream stream closed prematurely without completion event")
+
+// ErrStreamEmptyEOF indicates that an upstream stream reached EOF before any valid frame was committed.
+var ErrStreamEmptyEOF = errors.New("upstream stream closed before sending any data (EOF)")
+
+// DeliveryState captures the typed downstream delivery state for one attempt.
+// Keep it a pure value type (no sync/atomic fields) so GatewayContext remains copy-safe.
+type DeliveryState struct {
+	Committed              bool   // Committed response: response headers or first byte irreversibly sent downstream
+	Completed              bool   // Terminal event successfully written and flushed downstream
+	TerminalErrorDelivered bool   // Protocol terminal error frame already delivered downstream; Engine must not append another
+	ResponseID             string // Normalized response ID (replaces Tags["response_id"])
+	ResponseModel          string // Response model name (replaces Tags["response_model"])
+}
+
 // InteractionOp identifies the Gemini Interactions API lifecycle operation.
 type InteractionOp string
 
@@ -86,6 +105,7 @@ type GatewayContext struct {
 	UpstreamBody     []byte
 	UpstreamError    error
 	TTFT             time.Duration
+	Delivery         DeliveryState
 	FatalErr         error // Fatal error; when set, skips retry and fallback, terminates immediately
 
 	// OnUpstreamStart runs just before transport sends the outbound request.
@@ -118,16 +138,13 @@ type GatewayContext struct {
 // perAttemptTagKeys lists dynamic tag keys cleared on each retry.
 // Register new per-attempt tags here to prevent stale value leakage on retry.
 var perAttemptTagKeys = []string{
-	"response_id",
-	"response_model",
-	"response_completed_sent",
-	"message_stop_sent",
 	"upstream_finish_reason",
 	"anthropic_stop_reason",
 	"stream_saw_done",
 	"transmitted_chars",
+	"text_chars",
+	"thinking_chars",
 	"interaction_id",
-	"interaction_terminal_sent",
 	"interaction_status",
 }
 
@@ -139,7 +156,11 @@ func (c *GatewayContext) ResetAttempt() {
 	c.UpstreamResponse = nil
 	c.UpstreamBody = nil
 	c.UpstreamError = nil
+	c.cancelTTFTimer = nil
 	// TTFT is not reset — once set, the first byte has been sent
+	if !c.Delivery.Committed {
+		c.Delivery = DeliveryState{}
+	}
 
 	// Clear token stats for this attempt to avoid polluting final results
 	c.InputTokens = 0
@@ -314,4 +335,10 @@ func (c *GatewayContext) TriggerFirstByte() {
 			c.cancelTTFTimer = nil
 		}
 	}
+}
+
+// MarkCommitted marks the downstream response as irreversibly committed and records TTFT.
+func (c *GatewayContext) MarkCommitted() {
+	c.Delivery.Committed = true
+	c.TriggerFirstByte()
 }

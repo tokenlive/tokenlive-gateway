@@ -12,13 +12,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tokenlive/tokenlive-gateway/pkg/core"
+	"github.com/tokenlive/tokenlive-gateway/pkg/llm/upstream"
 )
 
 func TestHandleMessagesStream_EmptyUpstreamStreamWithDone(t *testing.T) {
 	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n"))}
 	rec := httptest.NewRecorder()
 	gctx := &core.GatewayContext{ResponseWriter: rec, Model: "glm-5.2", IsStream: true, RequestType: core.RequestTypeMessages}
-	require.NoError(t, handleMessagesStream(gctx, resp))
+	require.NoError(t, relayMessagesStream(gctx, upstream.NewResponse(resp, nil, nil)))
 	out := rec.Body.String()
 	assert.Contains(t, out, "event: message_start")
 	assert.Contains(t, out, "event: content_block_start")
@@ -26,7 +27,7 @@ func TestHandleMessagesStream_EmptyUpstreamStreamWithDone(t *testing.T) {
 	assert.Contains(t, out, "event: message_delta")
 	assert.Contains(t, out, "event: message_stop")
 	assert.True(t, rec.Flushed)
-	assert.Equal(t, "true", gctx.Tags["message_stop_sent"])
+	assert.True(t, gctx.Delivery.Completed)
 }
 
 func TestHandleMessagesStream_PrematureEOF_DoesNotForgeEndTurn(t *testing.T) {
@@ -35,14 +36,14 @@ func TestHandleMessagesStream_PrematureEOF_DoesNotForgeEndTurn(t *testing.T) {
 	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(upstreamSSE))}
 	rec := httptest.NewRecorder()
 	gctx := &core.GatewayContext{ResponseWriter: rec, Model: "glm-5.1", OriginalModel: "glm-5.1", IsStream: true, RequestType: core.RequestTypeMessages}
-	err := handleMessagesStream(gctx, resp)
+	err := relayMessagesStream(gctx, upstream.NewResponse(resp, nil, nil))
 	require.EqualError(t, err, "upstream stream closed prematurely without completion event")
 	out := rec.Body.String()
 	assert.Contains(t, out, "partial answer")
 	assert.Equal(t, 2, strings.Count(out, "event: content_block_stop"))
 	assert.NotContains(t, out, `"stop_reason":"end_turn"`)
 	assert.NotContains(t, out, "event: message_stop")
-	assert.NotEqual(t, "true", gctx.Tags["message_stop_sent"])
+	assert.False(t, gctx.Delivery.Completed)
 	assert.True(t, rec.Flushed)
 	assert.Equal(t, 25, gctx.TransmittedChars)
 }
@@ -58,10 +59,10 @@ data: [DONE]
 	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(upstreamSSE))}
 	rec := httptest.NewRecorder()
 	gctx := &core.GatewayContext{ResponseWriter: rec, Model: "GLM-5.1", OriginalModel: "claude-opus-5.1", IsStream: true, RequestType: core.RequestTypeMessages}
-	require.NoError(t, handleMessagesStream(gctx, resp))
+	require.NoError(t, relayMessagesStream(gctx, upstream.NewResponse(resp, nil, nil)))
 	assert.Contains(t, rec.Body.String(), "参照 route/rule/rule_set_remote.go 的模式：")
 	assert.Contains(t, rec.Body.String(), `"stop_reason":"end_turn"`)
-	assert.Equal(t, "true", gctx.Tags["message_stop_sent"])
+	assert.True(t, gctx.Delivery.Completed)
 	assert.Equal(t, "stop", gctx.Tags["upstream_finish_reason"])
 	assert.Equal(t, "end_turn", gctx.Tags["anthropic_stop_reason"])
 	assert.Equal(t, "true", gctx.Tags["stream_saw_done"])
@@ -76,12 +77,12 @@ func TestHandleMessagesStream_HTMLError(t *testing.T) {
 			body := &messagesTrackedBody{Reader: bytes.NewBufferString(html)}
 			rec := httptest.NewRecorder()
 			gctx := &core.GatewayContext{ResponseWriter: rec, Model: "glm-5.2", IsStream: true}
-			err := handleMessagesStream(gctx, &http.Response{StatusCode: http.StatusOK, Body: body})
+			err := relayMessagesStream(gctx, upstream.NewResponse(&http.Response{StatusCode: http.StatusOK, Body: body}, nil, nil))
 			require.EqualError(t, err, "upstream returned HTML error response instead of SSE stream")
 			assert.True(t, body.closed)
 			assert.Empty(t, rec.Body.String())
 			assert.Zero(t, gctx.TTFT)
-			assert.NotEqual(t, "true", gctx.Tags["message_stop_sent"])
+			assert.False(t, gctx.Delivery.Completed)
 		})
 	}
 }
@@ -147,7 +148,7 @@ func TestHandleMessagesStream_UsageTailReadThroughEOFAndMarkAfterFlush(t *testin
 			gctx := &core.GatewayContext{ResponseWriter: rec, Request: req, OriginalModel: originalModel, Model: "upstream-model", InputTokens: 11, OutputTokens: 3, IsStream: true, StartTime: time.Now().Add(-time.Second)}
 			firstByteCalls := 0
 			gctx.RegisterTTFTimer(func() { firstByteCalls++ })
-			rec.onFlush = func() { assert.NotEqual(t, "true", gctx.Tags["message_stop_sent"]) }
+			rec.onFlush = func() { assert.False(t, gctx.Delivery.Completed) }
 			body := &messagesChunkBody{chunks: []string{
 				"data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"hello\"}}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":7}}\n\n",
 				"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -157,12 +158,12 @@ func TestHandleMessagesStream_UsageTailReadThroughEOFAndMarkAfterFlush(t *testin
 			}}
 			body.beforeRead = func(read int) {
 				assert.NotContains(t, rec.Body.String(), "event: message_stop")
-				assert.NotEqual(t, "true", gctx.Tags["message_stop_sent"])
+				assert.False(t, gctx.Delivery.Completed)
 				if read > 0 {
 					assert.True(t, rec.Flushed)
 				}
 			}
-			require.NoError(t, handleMessagesStream(gctx, &http.Response{StatusCode: http.StatusOK, Body: body}))
+			require.NoError(t, relayMessagesStream(gctx, upstream.NewResponse(&http.Response{StatusCode: http.StatusOK, Body: body}, nil, nil)))
 			assert.True(t, body.closed)
 			assert.Equal(t, 6, body.read)
 			assert.Equal(t, 1, firstByteCalls)
@@ -177,7 +178,7 @@ func TestHandleMessagesStream_UsageTailReadThroughEOFAndMarkAfterFlush(t *testin
 				wantModel = "upstream-model"
 			}
 			assert.Contains(t, rec.Body.String(), `"model":"`+wantModel+`"`)
-			assert.Equal(t, "true", gctx.Tags["message_stop_sent"])
+			assert.True(t, gctx.Delivery.Completed)
 			assert.Equal(t, "5", gctx.Tags["text_chars"])
 			assert.Equal(t, "5", gctx.Tags["transmitted_chars"])
 			assert.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
@@ -193,7 +194,7 @@ func TestHandleMessagesStream_SplitFramingAndUnicodeAccounting(t *testing.T) {
 	body := &messagesChunkBody{chunks: []string{"event: ignored\r", "\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考\",\"content\":\"你🙂\"},\"finish_reason\":\"stop\"}]}\r", "\n\r\n", "data:  [DONE] \r\n\r\n"}}
 	rec := httptest.NewRecorder()
 	gctx := &core.GatewayContext{ResponseWriter: rec, Model: "model"}
-	require.NoError(t, handleMessagesStream(gctx, &http.Response{StatusCode: http.StatusOK, Body: body}))
+	require.NoError(t, relayMessagesStream(gctx, upstream.NewResponse(&http.Response{StatusCode: http.StatusOK, Body: body}, nil, nil)))
 	assert.True(t, body.closed)
 	assert.Contains(t, rec.Body.String(), "你🙂")
 	assert.Equal(t, 13, gctx.TransmittedChars)
@@ -206,13 +207,13 @@ func TestHandleMessagesStream_ToolArgumentsDoNotCountAsTransmittedChars(t *testi
 	body := &messagesTrackedBody{Reader: strings.NewReader("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"你好\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")}
 	rec := httptest.NewRecorder()
 	gctx := &core.GatewayContext{ResponseWriter: rec, Model: "model"}
-	require.NoError(t, handleMessagesStream(gctx, &http.Response{StatusCode: http.StatusOK, Body: body}))
+	require.NoError(t, relayMessagesStream(gctx, upstream.NewResponse(&http.Response{StatusCode: http.StatusOK, Body: body}, nil, nil)))
 	assert.True(t, body.closed)
 	assert.Contains(t, rec.Body.String(), "input_json_delta")
 	assert.Zero(t, gctx.TransmittedChars)
 	assert.Equal(t, "0", gctx.Tags["transmitted_chars"])
 	assert.True(t, rec.Flushed)
-	assert.Equal(t, "true", gctx.Tags["message_stop_sent"])
+	assert.True(t, gctx.Delivery.Completed)
 }
 
 func TestHandleMessagesStream_EmptyAndIncompleteFramingRemainErrors(t *testing.T) {
@@ -221,11 +222,11 @@ func TestHandleMessagesStream_EmptyAndIncompleteFramingRemainErrors(t *testing.T
 			body := &messagesTrackedBody{Reader: strings.NewReader(input)}
 			rec := httptest.NewRecorder()
 			gctx := &core.GatewayContext{ResponseWriter: rec}
-			err := handleMessagesStream(gctx, &http.Response{StatusCode: http.StatusOK, Body: body})
+			err := relayMessagesStream(gctx, upstream.NewResponse(&http.Response{StatusCode: http.StatusOK, Body: body}, nil, nil))
 			require.EqualError(t, err, "empty upstream stream: no content or completion signal received")
 			assert.True(t, body.closed)
 			assert.Empty(t, rec.Body.String())
-			assert.NotEqual(t, "true", gctx.Tags["message_stop_sent"])
+			assert.False(t, gctx.Delivery.Completed)
 		})
 	}
 }
@@ -241,7 +242,7 @@ func TestHandleMessagesStream_WithCachedTokens(t *testing.T) {
 	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(upstreamSSE))}
 	rec := httptest.NewRecorder()
 	gctx := &core.GatewayContext{ResponseWriter: rec, Model: "glm-5.1", IsStream: true, RequestType: core.RequestTypeMessages}
-	require.NoError(t, handleMessagesStream(gctx, resp))
+	require.NoError(t, relayMessagesStream(gctx, upstream.NewResponse(resp, nil, nil)))
 	assert.Equal(t, 100, gctx.InputTokens)
 	assert.Equal(t, 12, gctx.OutputTokens)
 	assert.Equal(t, 60, gctx.CachedTokens)

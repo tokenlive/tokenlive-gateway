@@ -49,14 +49,13 @@ func TestCall_NonStream_Success(t *testing.T) {
 		URL:    server.URL,
 		Body:   []byte(`{"m":1}`),
 		Header: h,
-		Stream: Consume,
 	})
 	if err != nil {
 		t.Fatalf("Call: %v", err)
 	}
-	defer resp.Body.Close()
+	defer resp.Close()
 
-	if gctx.UpstreamResponse != resp {
+	if gctx.UpstreamResponse != resp.Response {
 		t.Error("expected UpstreamResponse set")
 	}
 	body, _ := io.ReadAll(resp.Body)
@@ -112,7 +111,6 @@ func TestCall_Stream_NonSSE_Rejected(t *testing.T) {
 		URL:    server.URL,
 		Body:   []byte(`{}`),
 		Header: h,
-		Stream: Consume,
 	})
 	if err == nil {
 		t.Fatal("expected non-sse error")
@@ -142,7 +140,6 @@ func TestCall_Stream_Handoff_BodyReadableAfterReturn(t *testing.T) {
 		URL:    server.URL,
 		Body:   []byte(`{}`),
 		Header: h,
-		Stream: Handoff,
 	})
 	if err != nil {
 		t.Fatalf("Call: %v", err)
@@ -176,7 +173,7 @@ func TestCall_Stream_MissingContentType_ShortEventReturnsPromptly(t *testing.T) 
 	}()
 
 	type callResult struct {
-		resp *http.Response
+		resp *Response
 		err  error
 	}
 	resultCh := make(chan callResult, 1)
@@ -185,8 +182,7 @@ func TestCall_Stream_MissingContentType_ShortEventReturnsPromptly(t *testing.T) 
 			Client: server.Client(),
 			URL:    server.URL,
 			Header: make(http.Header),
-			Stream: Handoff,
-		})
+			})
 		resultCh <- callResult{resp: resp, err: err}
 	}()
 
@@ -230,7 +226,6 @@ func TestCall_Stream_MissingContentType_ClosePropagates(t *testing.T) {
 		Client: client,
 		URL:    "http://upstream.test/v1/responses",
 		Header: make(http.Header),
-		Stream: Handoff,
 	})
 	if err != nil {
 		t.Fatalf("Call: %v", err)
@@ -266,7 +261,6 @@ func TestCall_Stream_MissingContentType_PartialReadError(t *testing.T) {
 		Client: client,
 		URL:    "http://upstream.test/v1/responses",
 		Header: make(http.Header),
-		Stream: Handoff,
 	})
 	if err == nil {
 		t.Fatal("expected probe read error")
@@ -295,7 +289,6 @@ func TestCall_Stream_RequestBodyTooLargeReturns413(t *testing.T) {
 		Client: server.Client(),
 		URL:    server.URL,
 		Header: make(http.Header),
-		Stream: Handoff,
 	})
 	if err == nil {
 		t.Fatal("expected request-too-large error")
@@ -359,8 +352,7 @@ func TestCall_Stream_MissingContentType_ValidPreambleAndLargeFirstLine(t *testin
 				Client: client,
 				URL:    "http://upstream.test/v1/responses",
 				Header: make(http.Header),
-				Stream: Handoff,
-			})
+					})
 			if err != nil {
 				t.Fatalf("Call: %v", err)
 			}

@@ -85,8 +85,8 @@ func TestCompositeSelectionAndStreamCommitBoundary(t *testing.T) {
 			if provider.calls[0] != want || g.SmartRouting.JudgeUsage != nil || g.SmartRouting.Score != nil {
 				t.Fatalf("unexpected routing: %+v calls=%v", g.SmartRouting, provider.calls)
 			}
-			if tc.stream && (!strings.Contains(writer.Body.String(), "hello") || g.TTFT == 0) {
-				t.Fatalf("stream not forwarded: %s", writer.Body.String())
+			if tc.stream && (!strings.Contains(writer.Body.String(), "hello") || !g.Delivery.Committed || g.TTFT != 0) {
+				t.Fatalf("stream commit mismatch: body=%s delivery=%+v TTFT=%v", writer.Body.String(), g.Delivery, g.TTFT)
 			}
 			if g.Model != "smart" || g.OriginalModel != "smart" {
 				t.Fatal("logical identity changed")

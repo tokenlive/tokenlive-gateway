@@ -170,7 +170,7 @@ func (f *StatusCollectorFilter) OnResponse(gctx *core.GatewayContext) error {
 		return nil
 	}
 	clientDisconnected := errors.Is(gctx.Err, core.ErrClientDisconnected)
-	responseCompleted := gctx.GetTagValue("response_completed_sent") == "true"
+	responseCompleted := gctx.Delivery.Completed
 	if clientDisconnected && !f.includeClientDisconnect && !responseCompleted {
 		return nil
 	}

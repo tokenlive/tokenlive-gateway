@@ -231,7 +231,7 @@ func (f *TokenSettlementFilter) claimInteractionSettlement(ctx context.Context, 
 }
 
 func isInteractionTerminalOrUsed(gctx *core.GatewayContext) bool {
-	if gctx.GetTagValue("interaction_terminal_sent") == "true" {
+	if gctx.Delivery.Completed {
 		return true
 	}
 	status := gctx.GetTagValue("interaction_status")

@@ -156,6 +156,55 @@ func TestHedgingBothFailuresReturnWithoutWaitingForCancellation(t *testing.T) {
 	}
 }
 
+type deliveryHedgingProvider struct {
+	name string
+}
+
+func (p *deliveryHedgingProvider) Name() string            { return p.name }
+func (p *deliveryHedgingProvider) Type() core.ProviderType { return core.ProviderType("mock") }
+func (p *deliveryHedgingProvider) RequestTypes() []core.RequestType {
+	return []core.RequestType{core.RequestTypeResponses}
+}
+func (p *deliveryHedgingProvider) HealthCheck(context.Context) error { return nil }
+func (p *deliveryHedgingProvider) ValidateConfig() error             { return nil }
+func (p *deliveryHedgingProvider) Invoke(gctx *core.GatewayContext) error {
+	gctx.ResponseWriter.Header().Set("X-Test-Winner", p.name)
+	gctx.ResponseWriter.WriteHeader(http.StatusOK)
+	_, _ = gctx.ResponseWriter.Write([]byte("data: {\"type\":\"response.completed\"}\n\n"))
+	gctx.MarkCommitted()
+	gctx.Delivery.Completed = true
+	gctx.Delivery.ResponseID = "resp_" + p.name
+	gctx.Delivery.ResponseModel = "model_" + p.name
+	gctx.UsageObserved = true
+	gctx.InteractionID = "int_" + p.name
+	gctx.Tags["diag"] = p.name
+	return nil
+}
+
+func TestHedgingCopiesWinnerDeliveryAndUsageObservedAndHeaders(t *testing.T) {
+	a := &deliveryHedgingProvider{name: "a"}
+	b := &deliveryHedgingProvider{name: "b"}
+	discovery := &mockDiscovery{endpoints: []*core.Endpoint{{ID: "a", ProviderImpl: a}, {ID: "b", ProviderImpl: b}}}
+	invoke := NewHedgingInvoker(discovery, nil, map[string]core.LoadBalancer{"round_robin": &mockHedgingLoadBalancer{}}, core.NewCircuitBreakerManager(), newMockStateStore(), zap.NewNop(), nil)
+	rec := httptest.NewRecorder()
+	g := core.AcquireContext(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
+	defer core.ReleaseContext(g)
+	g.IsStream = true
+	g.Policy = &policy.Policy{InvocationPolicy: &policy.InvocationPolicy{RetryPolicy: &policy.RetryPolicy{BaseMs: 50}}}
+	if err := invoke.Invoke(g); err != nil {
+		t.Fatalf("hedging invoke failed: %v", err)
+	}
+	if !g.Delivery.Committed || !g.Delivery.Completed || g.Delivery.ResponseID != "resp_a" || g.Delivery.ResponseModel != "model_a" {
+		t.Fatalf("winner Delivery not copied: %+v", g.Delivery)
+	}
+	if !g.UsageObserved || g.InteractionID != "int_a" || g.Tags["diag"] != "a" {
+		t.Fatalf("winner metadata not copied: UsageObserved=%v InteractionID=%q Tags=%v", g.UsageObserved, g.InteractionID, g.Tags)
+	}
+	if rec.Header().Get("X-Test-Winner") != "a" {
+		t.Fatalf("winner header lost: %v", rec.Header())
+	}
+}
+
 func (mfi *mockFallbackInvoker) Invoke(gctx *core.GatewayContext) error {
 	mfi.called = true
 	gctx.UpstreamBody = []byte(`{"response":"fallback"}`)

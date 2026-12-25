@@ -867,6 +867,7 @@ func TestGeminiInteractions(t *testing.T) {
 		require.Contains(t, string(dropBody), "interaction.created")
 		require.Contains(t, string(dropBody), "event: error")
 		creditsAfterDrop := h.getCredits(apiKey)
+		require.Equal(t, expectedAfterStream, creditsAfterDrop, "premature EOF stream must not bill or claim settlement")
 
 		dropReconnReq, err := http.NewRequest(http.MethodGet, gatewayHTTP.URL+"/v1/interactions/int_sse_drop?stream=true&last_event_id=evt_drop&key=unused_client_key&api_key=unused_client_api_key&evil=drop", nil)
 		require.NoError(t, err)
@@ -876,7 +877,7 @@ func TestGeminiInteractions(t *testing.T) {
 		defer dropReconnResp.Body.Close()
 		require.Equal(t, http.StatusOK, dropReconnResp.StatusCode)
 		_, _ = io.ReadAll(dropReconnResp.Body)
-		require.Equal(t, creditsAfterDrop, h.getCredits(apiKey))
+		require.Equal(t, creditsAfterDrop-225, h.getCredits(apiKey), "reconnect GET with interaction.completed must settle the previously unsettled interaction once")
 
 		reqsA = h.upstreamA.requests()
 		require.Len(t, reqsA, 4)

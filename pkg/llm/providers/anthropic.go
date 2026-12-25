@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/tokenlive/tokenlive-gateway/pkg/core"
-	"github.com/tokenlive/tokenlive-gateway/pkg/llm"
 	"github.com/tokenlive/tokenlive-gateway/pkg/usage"
 )
 
@@ -99,11 +98,6 @@ func (p *AnthropicProvider) handleMessagesNonStream(gctx *core.GatewayContext, r
 
 	gctx.ObserveUsage(usage.Anthropic(string(body)))
 	return nil
-}
-
-// handleMessagesStream transparently passes through SSE streams; InterceptWriter uses the shared Anthropic usage decoder.
-func (p *AnthropicProvider) handleMessagesStream(gctx *core.GatewayContext, resp *http.Response) error {
-	return llm.PassthroughStream(gctx, resp, usage.Anthropic)
 }
 
 // Compile-time interface assertion
