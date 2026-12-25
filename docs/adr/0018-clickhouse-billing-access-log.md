@@ -24,6 +24,7 @@
    - **拥堵与故障降级**：当 ClickHouse 出现连接超时、宕机或批量写入失败时，Batcher 会将这批请求记录整体打包，**投递至网关现有的 Redis 补偿队列 (`pkg/compensation`)**。
    - **最终一致性**：后台的 Consumer 协程会定期读取 Redis 补偿队列中的积压数据，进行指数退避重试，直到成功写入 ClickHouse，保障数据的最终一致性。
    - **防重入**：因为重试可能会造成少量重复写入，ClickHouse 端的表使用 `ReplacingMergeTree` 引擎进行去重。
+   - **实现补充（2026-12-26）**：在 `Engine` 过滤链接口上，`AccessLogFilter.Criticality()` 保持返回 `core.BestEffort`，且 `OnResponse` 永不向上返回 error；缓冲队列溢出或 ClickHouse 批量写入失败均在过滤器内部直接投递至 Redis 补偿队列（`pkg/compensation`），避免触发 `Engine` 外层重复补偿并保持账单日志零丢失。
 
 4. **网关集成方式**：
    直接在现有的 `AccessLogFilter` 中进行重构扩展，避免修改 `wire.go` 依赖和多套环境配置文件（`local.yml` 等）。

@@ -8,16 +8,14 @@ import (
 
 // ActiveTurn is one generation turn in a WebSocket session.
 type ActiveTurn struct {
-	ResponseID     string
-	TempID         string          // Temp ID before official response_id is known
-	Tenant         string
-	UserID         string
-	Model          string
-	PrePaidAmount  float64         // Pre-paid amount/quota
-	StartTime      time.Time
-	SentTextTokens int             // Est. tokens already sent (for disconnect settlement)
-	IsSettled      bool            // Settled; prevents double settlement
-	Gctx           *GatewayContext // Bound GatewayContext for settlement
+	ResponseID string
+	TempID     string          // Temp ID before official response_id is known
+	Tenant     string
+	UserID     string
+	Model      string
+	StartTime  time.Time
+	IsSettled  bool            // Settled; prevents double settlement
+	Gctx       *GatewayContext // Bound GatewayContext for settlement
 }
 
 // WSSessionTracker tracks turns on one WebSocket connection.
@@ -47,6 +45,24 @@ func (t *WSSessionTracker) GetTurn(key string) *ActiveTurn {
 	return t.turns[key]
 }
 
+// GetOrSingleTurn looks up by responseID, falling back to the sole active turn when
+// responseID is omitted (or unmatched while only one turn is active).
+func (t *WSSessionTracker) GetOrSingleTurn(responseID string) *ActiveTurn {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if responseID != "" {
+		if turn := t.turns[responseID]; turn != nil {
+			return turn
+		}
+	}
+	if len(t.turns) == 1 {
+		for _, turn := range t.turns {
+			return turn
+		}
+	}
+	return nil
+}
+
 // AssociateLatestTempID binds the oldest unbound temp ID to responseID (FIFO).
 func (t *WSSessionTracker) AssociateLatestTempID(officialID string) *ActiveTurn {
 	t.mu.Lock()
@@ -74,20 +90,6 @@ func (t *WSSessionTracker) AssociateLatestTempID(officialID string) *ActiveTurn 
 	return nil
 }
 
-// AssociateOfficialID links temp ID to official responseID.
-func (t *WSSessionTracker) AssociateOfficialID(tempID, officialID string) *ActiveTurn {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	turn, exists := t.turns[tempID]
-	if exists {
-		delete(t.turns, tempID)
-		turn.ResponseID = officialID
-		t.turns[officialID] = turn
-		return turn
-	}
-	return nil
-}
-
 // RemoveTurn removes and returns a turn.
 func (t *WSSessionTracker) RemoveTurn(key string) *ActiveTurn {
 	t.mu.Lock()
@@ -96,6 +98,27 @@ func (t *WSSessionTracker) RemoveTurn(key string) *ActiveTurn {
 	if exists {
 		delete(t.turns, key)
 		return turn
+	}
+	return nil
+}
+
+// RemoveOrSingleTurn atomically removes a turn by responseID, or the sole active turn when
+// responseID is omitted. Returning nil guarantees idempotent settlement across duplicate terminals.
+func (t *WSSessionTracker) RemoveOrSingleTurn(responseID string) *ActiveTurn {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if responseID != "" {
+		if turn, exists := t.turns[responseID]; exists {
+			delete(t.turns, responseID)
+			return turn
+		}
+		return nil
+	}
+	if len(t.turns) == 1 {
+		for key, turn := range t.turns {
+			delete(t.turns, key)
+			return turn
+		}
 	}
 	return nil
 }
@@ -114,4 +137,3 @@ func (t *WSSessionTracker) GetUnsettledTurns() []*ActiveTurn {
 	t.turns = make(map[string]*ActiveTurn)
 	return unsettled
 }
-

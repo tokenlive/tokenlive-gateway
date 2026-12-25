@@ -50,7 +50,7 @@ func (f *TokenSettlementFilter) Criticality() core.FilterCriticality { return co
 
 func (f *TokenSettlementFilter) OnResponse(gctx *core.GatewayContext) error {
 	settled := finalizeUsage(gctx)
-	settlementCtx := settlementContext(gctx)
+	settlementCtx := gctx.DetachedContext()
 
 	decision, err := f.handleInteractionsSettlement(gctx, settlementCtx, &settled)
 	if err != nil {
@@ -96,23 +96,6 @@ func (f *TokenSettlementFilter) OnResponse(gctx *core.GatewayContext) error {
 		f.updateOutputEMA(gctx, settled.tokens.OutputTokens)
 	}
 	return err
-}
-
-func settlementContext(gctx *core.GatewayContext) context.Context {
-	if gctx == nil || gctx.Ctx == nil {
-		return context.Background()
-	}
-	if errors.Is(gctx.Err, core.ErrClientDisconnected) {
-		return context.WithoutCancel(gctx.Ctx)
-	}
-	return gctx.Ctx
-}
-
-func limitSettlementContext(gctx *core.GatewayContext) context.Context {
-	if gctx == nil || gctx.Ctx == nil {
-		return context.Background()
-	}
-	return context.WithoutCancel(gctx.Ctx)
 }
 
 func (f *TokenSettlementFilter) handleInteractionsSettlement(
@@ -361,7 +344,7 @@ func (f *TokenSettlementFilter) settleLegacyLimits(gctx *core.GatewayContext, se
 	if policy == nil || len(policy.LimitPolicies) == 0 {
 		return nil
 	}
-	ctx := limitSettlementContext(gctx)
+	ctx := gctx.DetachedContext()
 
 	for _, lp := range policy.LimitPolicies {
 		if lp.Type != "token" && lp.Type != "cost" {
@@ -374,7 +357,10 @@ func (f *TokenSettlementFilter) settleLegacyLimits(gctx *core.GatewayContext, se
 		var diff int64
 
 		if lp.Type == "token" {
-			actual := int64(settled.tokens.InputTokens + settled.tokens.OutputTokens)
+			var actual int64
+			if settled.billable {
+				actual = int64(settled.tokens.InputTokens + settled.tokens.OutputTokens)
+			}
 			var estimated int64
 			if !directPostCharge {
 				estimated = limiter.EstimateInputTokens(gctx, lp) + limiter.EstimateOutputTokens(context.Background(), f.stateStore, gctx.Tenant, gctx.UserID, gctx.Model)
@@ -382,7 +368,10 @@ func (f *TokenSettlementFilter) settleLegacyLimits(gctx *core.GatewayContext, se
 			diff = actual - estimated
 		} else if lp.Type == "cost" {
 			// The finalized cost is CNY; convert to li
-			actualCost := int64(settled.costYuan * 1000.0)
+			var actualCost int64
+			if settled.billable {
+				actualCost = int64(settled.costYuan * 1000.0)
+			}
 			var estimatedCost int64
 			if !directPostCharge {
 				// Align estimated cost with actual: bill known cached/cacheCreation at their
@@ -391,8 +380,11 @@ func (f *TokenSettlementFilter) settleLegacyLimits(gctx *core.GatewayContext, se
 				estimatedInputTokens := limiter.EstimateInputTokens(gctx, lp)
 				estimatedOutputTokens := limiter.EstimateOutputTokens(context.Background(), f.stateStore, gctx.Tenant, gctx.UserID, gctx.Model)
 
-				estCached := int64(settled.tokens.CachedTokens)
-				estCacheCreation := int64(settled.tokens.CacheCreationTokens)
+				var estCached, estCacheCreation int64
+				if settled.billable {
+					estCached = int64(settled.tokens.CachedTokens)
+					estCacheCreation = int64(settled.tokens.CacheCreationTokens)
+				}
 				if estCached < 0 {
 					estCached = 0
 				}
@@ -463,7 +455,7 @@ func (f *TokenSettlementFilter) SettleLimits(gctx *core.GatewayContext) error {
 }
 
 func (f *TokenSettlementFilter) settleReservations(gctx *core.GatewayContext, settled usageSettlement) error {
-	ctx := limitSettlementContext(gctx)
+	ctx := gctx.DetachedContext()
 	for i := range gctx.LimitReservations {
 		r := &gctx.LimitReservations[i]
 		if r.Settled {

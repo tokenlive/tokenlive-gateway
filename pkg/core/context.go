@@ -245,6 +245,20 @@ func ReleaseContext(gctx *GatewayContext) {
 	ctxPool.Put(gctx)
 }
 
+// DetachedContext returns a context that preserves values from Ctx without inheriting
+// request cancellation, for outbound settlement, metrics, event publishing, and cleanup.
+func (c *GatewayContext) DetachedContext() context.Context {
+	if c == nil || c.Ctx == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(c.Ctx)
+}
+
+// IsClientCanceled reports whether the downstream HTTP request context has been canceled.
+func (c *GatewayContext) IsClientCanceled() bool {
+	return c != nil && c.Request != nil && c.Request.Context().Err() != nil
+}
+
 // GetHeader returns all values for the given HTTP header key (supports multi-value).
 func (c *GatewayContext) GetHeader(key string) []string {
 	request := c.requestForGovernance()

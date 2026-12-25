@@ -15,40 +15,8 @@ func (e *Engine) parseRequest(gctx *GatewayContext) error {
 	rawPath := rawOrEscapedPath(gctx.Request.URL)
 	gctx.RequestType = resolveRequestType(rawPath)
 
-	// 1. Extract API Key and User ID
-	apiKey := gctx.Request.Header.Get("X-API-Key")
-	if apiKey == "" {
-		// Extract from Authorization / api-key / x-api-key for legacy test and direct-connect compatibility
-		auth := gctx.Request.Header.Get("Authorization")
-		if auth != "" {
-			parts := strings.SplitN(auth, " ", 2)
-			if len(parts) == 2 && strings.ToLower(parts[0]) == "bearer" {
-				apiKey = parts[1]
-			}
-		}
-		if apiKey == "" {
-			apiKey = gctx.Request.Header.Get("api-key")
-		}
-		if apiKey == "" {
-			apiKey = gctx.Request.Header.Get("x-api-key")
-		}
-		if apiKey == "" && gctx.Request.URL != nil {
-			apiKey = gctx.Request.URL.Query().Get("api_key")
-		}
-		if apiKey == "" && (gctx.RequestType == RequestTypeGeminiGenerateContent || gctx.RequestType == RequestTypeGeminiInteractions) {
-			apiKey = gctx.Request.Header.Get("x-goog-api-key")
-			if apiKey == "" && gctx.Request.URL != nil {
-				apiKey = gctx.Request.URL.Query().Get("key")
-			}
-		}
-	}
-	gctx.APIKey = apiKey
-	gctx.APIKeyID = gctx.Request.Header.Get("X-API-Key-ID")
-	gctx.APIKeyHash = gctx.Request.Header.Get("X-API-Key-Hash")
-	gctx.Tenant = gctx.Request.Header.Get("X-Tenant-ID")
-	gctx.UserID = gctx.Request.Header.Get("X-User-ID")
-	gctx.WorkspaceID = gctx.Request.Header.Get("X-Workspace-ID")
-	gctx.UserTenant = gctx.Request.Header.Get("X-User-Tenant")
+	// 1. Extract API Key and identity metadata
+	populateRequestIdentity(gctx)
 
 	// Read body
 	if err := e.readBody(gctx); err != nil {
@@ -74,6 +42,63 @@ func (e *Engine) parseRequest(gctx *GatewayContext) error {
 	}
 
 	return nil
+}
+
+// populateRequestIdentity extracts API key, tenant, user, and workspace identity from gctx.Request
+// for both HTTP and WebSocket entry points.
+func populateRequestIdentity(gctx *GatewayContext) {
+	if gctx == nil || gctx.Request == nil {
+		return
+	}
+	req := gctx.Request
+	apiKey := req.Header.Get("X-API-Key")
+	if apiKey == "" {
+		// Extract from Authorization / api-key / x-api-key for legacy test and direct-connect compatibility
+		auth := req.Header.Get("Authorization")
+		if auth != "" {
+			parts := strings.SplitN(auth, " ", 2)
+			if len(parts) == 2 && strings.ToLower(parts[0]) == "bearer" {
+				apiKey = parts[1]
+			}
+		}
+		if apiKey == "" {
+			apiKey = req.Header.Get("api-key")
+		}
+		if apiKey == "" {
+			apiKey = req.Header.Get("x-api-key")
+		}
+		if apiKey == "" && req.URL != nil {
+			apiKey = req.URL.Query().Get("api_key")
+		}
+		if apiKey == "" && (gctx.RequestType == RequestTypeGeminiGenerateContent || gctx.RequestType == RequestTypeGeminiInteractions) {
+			apiKey = req.Header.Get("x-goog-api-key")
+			if apiKey == "" && req.URL != nil {
+				apiKey = req.URL.Query().Get("key")
+			}
+		}
+	}
+	gctx.APIKey = apiKey
+	gctx.APIKeyID = req.Header.Get("X-API-Key-ID")
+	gctx.APIKeyHash = req.Header.Get("X-API-Key-Hash")
+	if gctx.APIKeyHash == "" && gctx.APIKey != "" {
+		gctx.APIKeyHash = HashUpstreamKey(gctx.APIKey)
+	}
+	if tenant, ok := req.Context().Value("tenant").(string); ok && tenant != "" {
+		gctx.Tenant = tenant
+	} else {
+		gctx.Tenant = req.Header.Get("X-Tenant-ID")
+	}
+	if userID, ok := req.Context().Value("user_id").(string); ok && userID != "" {
+		gctx.UserID = userID
+	} else {
+		gctx.UserID = req.Header.Get("X-User-ID")
+	}
+	if userTenant, ok := req.Context().Value("user_tenant").(string); ok && userTenant != "" {
+		gctx.UserTenant = userTenant
+	} else {
+		gctx.UserTenant = req.Header.Get("X-User-Tenant")
+	}
+	gctx.WorkspaceID = req.Header.Get("X-Workspace-ID")
 }
 
 // matchPipeline matches a Pipeline by standard RequestType with exact 1:1 lookup.

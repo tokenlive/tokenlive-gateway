@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -130,15 +131,6 @@ func (c *closeHookReadCloser) Close() error {
 	return nil
 }
 
-type httpStatusError struct {
-	code    int
-	message string
-}
-
-func (e *httpStatusError) Error() string   { return e.message }
-func (e *httpStatusError) Code() int       { return e.code }
-func (e *httpStatusError) Retryable() bool { return false }
-
 // Call sends one upstream HTTP request and returns a *Response owning the attempt lifecycle.
 // On success sets gctx.UpstreamResponse to the underlying *http.Response.
 // status>=400: reads body into gctx.UpstreamBody, releases timers/context, and returns an error.
@@ -243,8 +235,11 @@ func Call(gctx *core.GatewayContext, req Request) (*Response, error) {
 		cause := context.Cause(singleCtx)
 		stopFirstByte()
 		singleCancel(nil)
-		if cause == core.ErrGatewayFirstByteTimeout {
+		if errors.Is(cause, core.ErrGatewayFirstByteTimeout) {
 			return nil, fmt.Errorf("upstream request timeout (gateway policy active disconnect, first byte timeout): %w (%v)", core.ErrGatewayFirstByteTimeout, err)
+		}
+		if gctx.IsClientCanceled() {
+			return nil, fmt.Errorf("%w: %w", core.ErrClientDisconnected, err)
 		}
 		return nil, fmt.Errorf("upstream request: %w", err)
 	}
@@ -261,7 +256,7 @@ func Call(gctx *core.GatewayContext, req Request) (*Response, error) {
 		singleCancel(nil)
 		gctx.UpstreamBody = respBody
 		if gctx.Sensitive {
-			return nil, fmt.Errorf("upstream error: status %d", resp.StatusCode)
+			return nil, core.NewUpstreamError(resp.StatusCode, nil, true)
 		}
 		fields := []zap.Field{
 			zap.String("endpoint_id", endpointID),
@@ -272,7 +267,7 @@ func Call(gctx *core.GatewayContext, req Request) (*Response, error) {
 			fields = append(fields, zap.String("req_body", string(req.Body)))
 		}
 		gctx.Logger(zap.L()).Warn("upstream error details", fields...)
-		return nil, fmt.Errorf("upstream error: status %d, body: %s", resp.StatusCode, string(respBody))
+		return nil, core.NewUpstreamError(resp.StatusCode, respBody, false)
 	}
 
 	if gctx.IsStream {
@@ -299,14 +294,14 @@ func Call(gctx *core.GatewayContext, req Request) (*Response, error) {
 				singleCancel(nil)
 				gctx.UpstreamBody = body
 				if isRequestBodyTooLargeResponse(body) {
-					return nil, &httpStatusError{
-						code: http.StatusRequestEntityTooLarge,
-						message: fmt.Sprintf(
+					return nil, core.NewClientError(
+						http.StatusRequestEntityTooLarge,
+						fmt.Sprintf(
 							"upstream stream request returned non-stream content-type: %s, body: %s",
 							contentType,
 							string(body),
 						),
-					}
+					)
 				}
 				if probeErr != nil && probeErr != io.EOF {
 					return nil, fmt.Errorf("upstream stream request returned non-stream content-type: %s, body: %s: %w", contentType, string(body), probeErr)

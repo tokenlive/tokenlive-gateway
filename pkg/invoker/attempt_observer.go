@@ -1,6 +1,7 @@
 package invoker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -61,11 +62,14 @@ func (a *observedAttempt) hedgedOutcome(err error) {
 	a.once.Do(func() {
 		defer a.lease.Release()
 		var dialectRejection core.ChatDialectError
-		if errors.As(err, &dialectRejection) {
+		if errors.As(err, &dialectRejection) ||
+			errors.Is(err, core.ErrClientDisconnected) ||
+			errors.Is(err, errHedgeLoserCanceled) ||
+			(a.gctx != nil && a.gctx.Ctx != nil && errors.Is(context.Cause(a.gctx.Ctx), errHedgeLoserCanceled)) {
 			return
 		}
 		if err != nil {
-			// 包括 loser cancel/断连/不可重试，是否计数仍由 Manager.MatchError 决定。
+			// 非断连、非败者取消的错误交由 Manager.MatchError 决定是否计入熔断。
 			a.lease.RecordFailure(a.gctx, err)
 			return
 		}

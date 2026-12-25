@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
+	"github.com/tokenlive/tokenlive-gateway/pkg/policy"
 	"go.uber.org/zap"
 )
 
@@ -20,16 +22,23 @@ type mockLimitFilter struct{}
 func (f *mockLimitFilter) Name() string { return "rate_limit" }
 func (f *mockLimitFilter) Order() int   { return 20 }
 func (f *mockLimitFilter) OnRequest(gctx *GatewayContext) error {
-	gctx.Cost = 100.0 // 模拟预扣费 100
+	gctx.Cost = 100.0
 	return nil
 }
 
 type TestSettleResult struct {
-	PromptTokens     int
-	CompletionTokens int
-	CachedTokens     int
-	TransmittedChars int
-	IsStream         bool
+	PromptTokens       int
+	CompletionTokens   int
+	CachedTokens       int
+	TransmittedChars   int
+	IsStream           bool
+	Err                error
+	StatusCode         int
+	Delivery           DeliveryState
+	APIKey             string
+	SelectedEndpointID string
+	OriginalModel      string
+	DetachedCtxErr     error
 }
 
 // mockSettlementFilter 模拟计费结算过滤器
@@ -46,85 +55,50 @@ func (f *mockSettlementFilter) OnResponse(gctx *GatewayContext) error {
 		gctx.OutputTokens = int(float64(gctx.TransmittedChars) * 0.5)
 	}
 	f.settledChan <- TestSettleResult{
-		PromptTokens:     gctx.InputTokens,
-		CompletionTokens: gctx.OutputTokens,
-		CachedTokens:     gctx.CachedTokens,
-		TransmittedChars: gctx.TransmittedChars,
-		IsStream:         gctx.IsStream,
+		PromptTokens:       gctx.InputTokens,
+		CompletionTokens:   gctx.OutputTokens,
+		CachedTokens:       gctx.CachedTokens,
+		TransmittedChars:   gctx.TransmittedChars,
+		IsStream:           gctx.IsStream,
+		Err:                gctx.Err,
+		StatusCode:         HTTPStatusCode(gctx.Err),
+		Delivery:           gctx.Delivery,
+		APIKey:             gctx.APIKey,
+		SelectedEndpointID: func() string {
+			if gctx.SelectedEndpoint != nil {
+				return gctx.SelectedEndpoint.ID
+			}
+			return ""
+		}(),
+		OriginalModel:  gctx.OriginalModel,
+		DetachedCtxErr: gctx.DetachedContext().Err(),
 	}
 	return nil
 }
 
-func TestEngine_HandleWebSocketRequest_SuccessFlow(t *testing.T) {
-	logger, _ := zap.NewDevelopment()
-	ss := newMockStateStore()
-
-	// 1. 创建上游 Mock WebSocket 服务
-	upgrader := websocket.Upgrader{}
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-
-		for {
-			mt, p, err := conn.ReadMessage()
-			if err != nil {
-				return
-			}
-			var req map[string]interface{}
-			if err := json.Unmarshal(p, &req); err == nil {
-				if req["type"] == "response.create" {
-					createdEvent := `{"type": "response.created", "response": {"id": "resp_ws_123", "model": "gpt-4"}}`
-					_ = conn.WriteMessage(mt, []byte(createdEvent))
-
-					time.Sleep(10 * time.Millisecond)
-					deltaEvent := `{"type": "response.output_text.delta", "response_id": "resp_ws_123", "delta": "Hello World"}`
-					_ = conn.WriteMessage(mt, []byte(deltaEvent))
-
-					time.Sleep(10 * time.Millisecond)
-					doneEvent := `{
-						"type": "response.done",
-						"response": {
-							"id": "resp_ws_123",
-							"usage": {"input_tokens": 5, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 3}}
-						}
-					}`
-					_ = conn.WriteMessage(mt, []byte(doneEvent))
-				}
-			}
-		}
-	}))
-	defer upstreamServer.Close()
-
-	// 2. 注册端点
-	ep := &Endpoint{
-		ID:               "ep-ws-test",
-		Provider:         "openai",
-		Model:            "gpt-4",
-		URL:              upstreamServer.URL,
-		RequestTypes:     []RequestType{RequestTypeResponses},
-		ProviderProtocol: "openai",
-	}
-
+func newWSTestEngine(endpoints []*Endpoint, settleChan chan TestSettleResult, reqPolicy *policy.Policy) (*Engine, *mockStateStore, *CircuitBreakerManager) {
 	sd := NewStaticDiscovery()
-	sd.RegisterService("gpt-4", []*Endpoint{ep})
+	sd.RegisterService("gpt-4", endpoints)
 
-	settleChan := make(chan TestSettleResult, 5)
+	ss := newMockStateStore()
+	cb := NewCircuitBreakerManager()
+	logger := zap.NewNop()
 
 	pipeline := &Pipeline{
 		Name:            "responses",
 		RequestTypes:    []RequestType{RequestTypeResponses},
 		InboundFilters:  []InboundFilter{&mockLimitFilter{}},
 		OutboundFilters: []OutboundFilter{&mockSettlementFilter{settledChan: settleChan}},
-		Invoker:         nil,
 	}
 
 	engine := newTestEngine(map[string]*Pipeline{"responses": pipeline})
 	engine.discovery = sd
 	engine.stateStore = ss
+	engine.cbManager = cb
 	engine.logger = logger
+	if reqPolicy != nil {
+		engine.policyProvider = &mockPolicyProvider{policy: reqPolicy}
+	}
 	engine.config = &EngineConfig{
 		Pipelines: map[string]*PipelineConfig{
 			"responses": {
@@ -140,8 +114,70 @@ func TestEngine_HandleWebSocketRequest_SuccessFlow(t *testing.T) {
 			},
 		},
 	}
+	return engine, ss, cb
+}
 
-	// 3. 启动网关 Mock 服务器
+func singleFailureCBPolicy() *policy.Policy {
+	return &policy.Policy{
+		CircuitBreakPolicies: []*policy.CircuitBreakPolicy{
+			{
+				Level:                   "ENDPOINT",
+				SlidingWindowType:       "count",
+				SlidingWindowSize:       1,
+				MinCallsThreshold:       1,
+				FailureRateThreshold:    1,
+				WaitDurationInOpenState: 60000,
+			},
+		},
+	}
+}
+
+func TestEngine_HandleWebSocketRequest_SuccessFlow(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		for {
+			mt, p, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req map[string]interface{}
+			if err := json.Unmarshal(p, &req); err == nil && req["type"] == "response.create" {
+				_ = conn.WriteMessage(mt, []byte(`{"type": "response.created", "response": {"id": "resp_ws_123", "model": "gpt-4"}}`))
+				time.Sleep(10 * time.Millisecond)
+				// Omit response_id to verify single-active-turn fallback attribution
+				_ = conn.WriteMessage(mt, []byte(`{"type": "response.output_text.delta", "delta": "Hello World"}`))
+				time.Sleep(10 * time.Millisecond)
+				_ = conn.WriteMessage(mt, []byte(`{
+					"type": "response.done",
+					"response": {
+						"id": "resp_ws_123",
+						"model": "gpt-4-turbo",
+						"usage": {"input_tokens": 5, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 3}}
+					}
+				}`))
+			}
+		}
+	}))
+	defer upstreamServer.Close()
+
+	ep := &Endpoint{
+		ID:               "ep-ws-test",
+		Provider:         "openai",
+		Model:            "gpt-4",
+		URL:              upstreamServer.URL,
+		RequestTypes:     []RequestType{RequestTypeResponses},
+		ProviderProtocol: "openai",
+	}
+
+	settleChan := make(chan TestSettleResult, 5)
+	engine, _, _ := newWSTestEngine([]*Endpoint{ep}, settleChan, nil)
+
 	gatewayServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.ToLower(r.Header.Get("Upgrade")) == "websocket" {
 			engine.HandleWebSocketRequest(w, r)
@@ -151,22 +187,17 @@ func TestEngine_HandleWebSocketRequest_SuccessFlow(t *testing.T) {
 	}))
 	defer gatewayServer.Close()
 
-	// 4. 客户端拨号网关
 	gatewayWSURL := "ws" + strings.TrimPrefix(gatewayServer.URL, "http") + "/v1/responses?model=gpt-4"
-	clientConn, _, err := websocket.DefaultDialer.Dial(gatewayWSURL, nil)
+	headers := http.Header{"Authorization": []string{"Bearer sk-ws-client-key"}}
+	clientConn, _, err := websocket.DefaultDialer.Dial(gatewayWSURL, headers)
 	assert.NoError(t, err)
 	defer clientConn.Close()
 
-	// 5. 客户端发送 response.create
-	createReq := `{"type": "response.create", "response": {"modalities": ["text"]}}`
-	err = clientConn.WriteMessage(websocket.TextMessage, []byte(createReq))
-	assert.NoError(t, err)
+	assert.NoError(t, clientConn.WriteMessage(websocket.TextMessage, []byte(`{"type": "response.create", "response": {"modalities": ["text"]}}`)))
 
-	// 6. 客户端读取并校验事件
 	var eventsReceived []string
 	var doneWG sync.WaitGroup
 	doneWG.Add(1)
-
 	go func() {
 		defer doneWG.Done()
 		for {
@@ -177,7 +208,7 @@ func TestEngine_HandleWebSocketRequest_SuccessFlow(t *testing.T) {
 			var header struct {
 				Type string `json:"type"`
 			}
-			if err := json.Unmarshal(p, &header); err == nil {
+			if json.Unmarshal(p, &header) == nil {
 				eventsReceived = append(eventsReceived, header.Type)
 				if header.Type == "response.done" {
 					return
@@ -185,31 +216,33 @@ func TestEngine_HandleWebSocketRequest_SuccessFlow(t *testing.T) {
 			}
 		}
 	}()
-
 	doneWG.Wait()
 
-	// 7. 断言接收事件流
 	assert.Contains(t, eventsReceived, "response.created")
 	assert.Contains(t, eventsReceived, "response.output_text.delta")
 	assert.Contains(t, eventsReceived, "response.done")
 
-	// 8. 校验结算拦截器是否收到回调，且 Token 数量吻合
 	select {
-	case settledGctx := <-settleChan:
-		assert.Equal(t, 5, settledGctx.PromptTokens)
-		assert.Equal(t, 10, settledGctx.CompletionTokens)
-		assert.Equal(t, 3, settledGctx.CachedTokens)
-		assert.Equal(t, len("Hello World"), settledGctx.TransmittedChars)
+	case res := <-settleChan:
+		assert.NoError(t, res.Err)
+		assert.Equal(t, http.StatusOK, res.StatusCode)
+		assert.Equal(t, 5, res.PromptTokens)
+		assert.Equal(t, 10, res.CompletionTokens)
+		assert.Equal(t, 3, res.CachedTokens)
+		assert.Equal(t, len("Hello World"), res.TransmittedChars)
+		assert.True(t, res.Delivery.Committed)
+		assert.True(t, res.Delivery.Completed)
+		assert.Equal(t, "resp_ws_123", res.Delivery.ResponseID)
+		assert.Equal(t, "gpt-4-turbo", res.Delivery.ResponseModel)
+		assert.Equal(t, "ep-ws-test", res.SelectedEndpointID)
+		assert.Equal(t, "sk-ws-client-key", res.APIKey)
+		assert.Equal(t, "gpt-4", res.OriginalModel)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for settlement filter execution")
 	}
 }
 
 func TestEngine_HandleWebSocketRequest_PrematureDisconnect_LengthFallback(t *testing.T) {
-	logger, _ := zap.NewDevelopment()
-	ss := newMockStateStore()
-
-	// 1. 创建上游 Mock WebSocket 服务
 	upgrader := websocket.Upgrader{}
 	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -223,7 +256,7 @@ func TestEngine_HandleWebSocketRequest_PrematureDisconnect_LengthFallback(t *tes
 			return
 		}
 		var req map[string]interface{}
-		if err := json.Unmarshal(p, &req); err == nil && req["type"] == "response.create" {
+		if json.Unmarshal(p, &req) == nil && req["type"] == "response.create" {
 			_ = conn.WriteMessage(mt, []byte(`{"type": "response.created", "response": {"id": "resp_ws_disconnect", "model": "gpt-4"}}`))
 			time.Sleep(10 * time.Millisecond)
 			_ = conn.WriteMessage(mt, []byte(`{"type": "response.output_text.delta", "response_id": "resp_ws_disconnect", "delta": "PartialTextContent"}`))
@@ -241,38 +274,8 @@ func TestEngine_HandleWebSocketRequest_PrematureDisconnect_LengthFallback(t *tes
 		ProviderProtocol: "openai",
 	}
 
-	sd := NewStaticDiscovery()
-	sd.RegisterService("gpt-4", []*Endpoint{ep})
-
 	settleChan := make(chan TestSettleResult, 5)
-
-	pipeline := &Pipeline{
-		Name:            "responses",
-		RequestTypes:    []RequestType{RequestTypeResponses},
-		InboundFilters:  []InboundFilter{&mockLimitFilter{}},
-		OutboundFilters: []OutboundFilter{&mockSettlementFilter{settledChan: settleChan}},
-		Invoker:         nil,
-	}
-
-	engine := newTestEngine(map[string]*Pipeline{"responses": pipeline})
-	engine.discovery = sd
-	engine.stateStore = ss
-	engine.logger = logger
-	engine.config = &EngineConfig{
-		Pipelines: map[string]*PipelineConfig{
-			"responses": {
-				Name:            "responses",
-				RequestTypes:    []RequestType{RequestTypeResponses},
-				InboundFilters:  []string{"rate_limit"},
-				OutboundFilters: []string{"token_settlement"},
-				Invoker: InvokerConfig{
-					Type:         "cluster",
-					Routers:      []string{"capability"},
-					LoadBalancer: "round_robin",
-				},
-			},
-		},
-	}
+	engine, _, cb := newWSTestEngine([]*Endpoint{ep}, settleChan, singleFailureCBPolicy())
 
 	gatewayServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.ToLower(r.Header.Get("Upgrade")) == "websocket" {
@@ -282,16 +285,12 @@ func TestEngine_HandleWebSocketRequest_PrematureDisconnect_LengthFallback(t *tes
 	}))
 	defer gatewayServer.Close()
 
-	// 2. 客户端连接
 	gatewayWSURL := "ws" + strings.TrimPrefix(gatewayServer.URL, "http") + "/v1/responses?model=gpt-4"
 	clientConn, _, err := websocket.DefaultDialer.Dial(gatewayWSURL, nil)
 	assert.NoError(t, err)
 
-	// 3. 发生 response.create
-	err = clientConn.WriteMessage(websocket.TextMessage, []byte(`{"type": "response.create"}`))
-	assert.NoError(t, err)
+	assert.NoError(t, clientConn.WriteMessage(websocket.TextMessage, []byte(`{"type": "response.create"}`)))
 
-	// 4. 等待收到部分 delta
 	_, p, err := clientConn.ReadMessage()
 	assert.NoError(t, err)
 	assert.Contains(t, string(p), "response.created")
@@ -300,17 +299,246 @@ func TestEngine_HandleWebSocketRequest_PrematureDisconnect_LengthFallback(t *tes
 	assert.NoError(t, err)
 	assert.Contains(t, string(p), "response.output_text.delta")
 
-	// 5. 模拟客户端异常断连
+	// Simulate downstream client disconnect
 	clientConn.Close()
 
-	// 6. 校验结算拦截器是否被触发，且通过“方案 3”进行粗估字数扣款
 	select {
-	case settledGctx := <-settleChan:
-		assert.Equal(t, 9, settledGctx.CompletionTokens)
-		assert.Equal(t, 0, settledGctx.PromptTokens)
-		assert.Equal(t, len("PartialTextContent"), settledGctx.TransmittedChars)
-		assert.True(t, settledGctx.IsStream)
+	case res := <-settleChan:
+		assert.True(t, errors.Is(res.Err, ErrClientDisconnected), "expected ErrClientDisconnected, got %v", res.Err)
+		assert.Equal(t, StatusClientClosedRequest, res.StatusCode)
+		assert.Equal(t, 9, res.CompletionTokens)
+		assert.Equal(t, 0, res.PromptTokens)
+		assert.Equal(t, len("PartialTextContent"), res.TransmittedChars)
+		assert.True(t, res.IsStream)
+		assert.True(t, res.Delivery.Committed)
+		assert.False(t, res.Delivery.Completed)
+		assert.NotEqual(t, CircuitOpen, cb.GetState(ep.ID))
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for length fallback settlement")
 	}
+}
+
+func TestEngine_HandleWebSocketRequest_ResponseCompletedAndDeduplication(t *testing.T) {
+	cases := []struct {
+		name      string
+		terminals []string
+	}{
+		{
+			name: "completed only",
+			terminals: []string{
+				`{"type":"response.completed","response":{"id":"resp_comp_1","model":"gpt-4","usage":{"input_tokens":8,"output_tokens":4}}}`,
+			},
+		},
+		{
+			name: "done followed by completed settles once",
+			terminals: []string{
+				`{"type":"response.done","response":{"id":"resp_comp_1","model":"gpt-4","usage":{"input_tokens":8,"output_tokens":4}}}`,
+				`{"type":"response.completed","response":{"id":"resp_comp_1","model":"gpt-4","usage":{"input_tokens":8,"output_tokens":4}}}`,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upgrader := websocket.Upgrader{}
+			upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				mt, _, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				_ = conn.WriteMessage(mt, []byte(`{"type":"response.created","response":{"id":"resp_comp_1","model":"gpt-4"}}`))
+				for _, term := range tc.terminals {
+					_ = conn.WriteMessage(mt, []byte(term))
+				}
+			}))
+			defer upstreamServer.Close()
+
+			ep := &Endpoint{ID: "ep-ws-comp", Provider: "openai", Model: "gpt-4", URL: upstreamServer.URL, RequestTypes: []RequestType{RequestTypeResponses}, ProviderProtocol: "openai"}
+			settleChan := make(chan TestSettleResult, 4)
+			engine, _, _ := newWSTestEngine([]*Endpoint{ep}, settleChan, nil)
+
+			gatewayServer := httptest.NewServer(http.HandlerFunc(engine.HandleWebSocketRequest))
+			defer gatewayServer.Close()
+
+			gatewayWSURL := "ws" + strings.TrimPrefix(gatewayServer.URL, "http") + "/v1/responses?model=gpt-4"
+			clientConn, _, err := websocket.DefaultDialer.Dial(gatewayWSURL, nil)
+			assert.NoError(t, err)
+			defer clientConn.Close()
+
+			assert.NoError(t, clientConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create"}`)))
+
+			select {
+			case res := <-settleChan:
+				assert.NoError(t, res.Err)
+				assert.True(t, res.Delivery.Completed)
+				assert.Equal(t, 8, res.PromptTokens)
+				assert.Equal(t, 4, res.CompletionTokens)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timeout waiting for terminal settlement")
+			}
+
+			// Ensure no duplicate settlement arrives
+			select {
+			case dup := <-settleChan:
+				t.Fatalf("expected exactly one settlement, got duplicate: %+v", dup)
+			case <-time.After(80 * time.Millisecond):
+			}
+		})
+	}
+}
+
+func TestEngine_HandleWebSocketRequest_UpstreamDisconnectMarksErrorAndTripsBreaker(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		_, _, err = conn.ReadMessage()
+		if err != nil {
+			_ = conn.Close()
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_up_drop","model":"gpt-4"}}`))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.output_text.delta","response_id":"resp_up_drop","delta":"abc"}}`))
+		time.Sleep(15 * time.Millisecond)
+		// Drop upstream connection before sending any terminal event
+		_ = conn.UnderlyingConn().Close()
+	}))
+	defer upstreamServer.Close()
+
+	ep := &Endpoint{ID: "ep-ws-updrop", Provider: "openai", Model: "gpt-4", URL: upstreamServer.URL, RequestTypes: []RequestType{RequestTypeResponses}, ProviderProtocol: "openai"}
+	settleChan := make(chan TestSettleResult, 4)
+	engine, _, cb := newWSTestEngine([]*Endpoint{ep}, settleChan, singleFailureCBPolicy())
+
+	gatewayServer := httptest.NewServer(http.HandlerFunc(engine.HandleWebSocketRequest))
+	defer gatewayServer.Close()
+
+	gatewayWSURL := "ws" + strings.TrimPrefix(gatewayServer.URL, "http") + "/v1/responses?model=gpt-4"
+	clientConn, _, err := websocket.DefaultDialer.Dial(gatewayWSURL, nil)
+	assert.NoError(t, err)
+	defer clientConn.Close()
+
+	assert.NoError(t, clientConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create"}`)))
+
+	select {
+	case res := <-settleChan:
+		assert.Error(t, res.Err)
+		assert.False(t, errors.Is(res.Err, ErrClientDisconnected), "upstream drop must not be classified as client disconnect: %v", res.Err)
+		assert.NoError(t, res.DetachedCtxErr)
+		assert.False(t, res.Delivery.Completed)
+		assert.Equal(t, CircuitOpen, cb.GetState(ep.ID))
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for upstream-disconnect settlement")
+	}
+}
+
+func TestEngine_HandleWebSocketRequest_ResponseFailedTerminalEvent(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		mt, _, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		_ = conn.WriteMessage(mt, []byte(`{"type":"response.created","response":{"id":"resp_fail_1","model":"gpt-4"}}`))
+		_ = conn.WriteMessage(mt, []byte(`{"type":"response.failed","response":{"id":"resp_fail_1","model":"gpt-4","error":{"message":"model overloaded"}}}`))
+	}))
+	defer upstreamServer.Close()
+
+	ep := &Endpoint{ID: "ep-ws-fail", Provider: "openai", Model: "gpt-4", URL: upstreamServer.URL, RequestTypes: []RequestType{RequestTypeResponses}, ProviderProtocol: "openai"}
+	settleChan := make(chan TestSettleResult, 4)
+	engine, _, cb := newWSTestEngine([]*Endpoint{ep}, settleChan, singleFailureCBPolicy())
+
+	gatewayServer := httptest.NewServer(http.HandlerFunc(engine.HandleWebSocketRequest))
+	defer gatewayServer.Close()
+
+	gatewayWSURL := "ws" + strings.TrimPrefix(gatewayServer.URL, "http") + "/v1/responses?model=gpt-4"
+	clientConn, _, err := websocket.DefaultDialer.Dial(gatewayWSURL, nil)
+	assert.NoError(t, err)
+	defer clientConn.Close()
+
+	assert.NoError(t, clientConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create"}`)))
+
+	select {
+	case res := <-settleChan:
+		assert.Error(t, res.Err)
+		assert.Contains(t, res.Err.Error(), "model overloaded")
+		assert.False(t, errors.Is(res.Err, ErrClientDisconnected))
+		assert.True(t, res.Delivery.TerminalErrorDelivered)
+		assert.False(t, res.Delivery.Completed)
+		assert.Equal(t, CircuitOpen, cb.GetState(ep.ID))
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for response.failed settlement")
+	}
+
+	select {
+	case dup := <-settleChan:
+		t.Fatalf("expected single settlement for response.failed, got duplicate: %+v", dup)
+	case <-time.After(80 * time.Millisecond):
+	}
+}
+
+func TestEngine_HandleWebSocketRequest_HandshakeRetryAndObservation(t *testing.T) {
+	badServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	defer badServer.Close()
+
+	upgrader := websocket.Upgrader{}
+	goodServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		mt, _, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		_ = conn.WriteMessage(mt, []byte(`{"type":"response.created","response":{"id":"resp_retry_ok","model":"gpt-4"}}`))
+		_ = conn.WriteMessage(mt, []byte(`{"type":"response.completed","response":{"id":"resp_retry_ok","usage":{"input_tokens":2,"output_tokens":3}}}`))
+	}))
+	defer goodServer.Close()
+
+	epBad := &Endpoint{ID: "ep-ws-bad", Provider: "openai", Model: "gpt-4", URL: badServer.URL, RequestTypes: []RequestType{RequestTypeResponses}, ProviderProtocol: "openai"}
+	epGood := &Endpoint{ID: "ep-ws-good", Provider: "openai", Model: "gpt-4", URL: goodServer.URL, RequestTypes: []RequestType{RequestTypeResponses}, ProviderProtocol: "openai"}
+
+	settleChan := make(chan TestSettleResult, 4)
+	engine, ss, cb := newWSTestEngine([]*Endpoint{epBad, epGood}, settleChan, singleFailureCBPolicy())
+
+	gatewayServer := httptest.NewServer(http.HandlerFunc(engine.HandleWebSocketRequest))
+	defer gatewayServer.Close()
+
+	gatewayWSURL := "ws" + strings.TrimPrefix(gatewayServer.URL, "http") + "/v1/responses?model=gpt-4"
+	clientConn, _, err := websocket.DefaultDialer.Dial(gatewayWSURL, nil)
+	assert.NoError(t, err)
+	defer clientConn.Close()
+
+	assert.NoError(t, clientConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create"}`)))
+
+	select {
+	case res := <-settleChan:
+		assert.NoError(t, res.Err)
+		assert.Equal(t, "ep-ws-good", res.SelectedEndpointID)
+		assert.Equal(t, 2, res.PromptTokens)
+		assert.Equal(t, 3, res.CompletionTokens)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for retry settlement")
+	}
+
+	assert.Equal(t, CircuitOpen, cb.GetState(epBad.ID))
+	ss.mu.Lock()
+	_, recorded := ss.latency[epGood.ID]
+	ss.mu.Unlock()
+	assert.True(t, recorded, "expected latency recorded for winning endpoint %s", epGood.ID)
 }

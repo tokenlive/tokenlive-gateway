@@ -592,3 +592,28 @@ func TestRelayTranslated_BatchPreCommitValidatorRejectsBeforeCommit(t *testing.T
 		t.Fatalf("unexpected delivery state: %+v", gctx.Delivery)
 	}
 }
+
+func TestContentLength_ReasoningAndThinkingFields(t *testing.T) {
+	tests := []struct {
+		name     string
+		protocol string
+		data     string
+		want     int
+	}{
+		{"anthropic text and thinking", "anthropic", `{"delta":{"text":"hi","thinking":"think"}}`, 7},
+		{"anthropic thinking only", "anthropic", `{"delta":{"type":"thinking_delta","thinking":"abcde"}}`, 5},
+		{"openai reasoning_content", "openai", `{"choices":[{"delta":{"reasoning_content":"reason"}}]}`, 6},
+		{"openai reasoning fallback", "openai", `{"choices":[{"delta":{"reasoning":"plan"}}]}`, 4},
+		{"openai thinking fallback", "openai", `{"choices":[{"delta":{"thinking":"step"}}]}`, 4},
+		{"openai prefers reasoning_content without double counting", "openai", `{"choices":[{"delta":{"content":"ok","reasoning_content":"abc","reasoning":"longer"}}]}`, 5},
+		{"gemini interactions thought delta", "gemini", `{"event_type":"step.delta","delta":{"thought":"hmm"}}`, 3},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ContentLength(tc.protocol, tc.data); got != tc.want {
+				t.Errorf("ContentLength(%q, %q) = %d, want %d", tc.protocol, tc.data, got, tc.want)
+			}
+		})
+	}
+}

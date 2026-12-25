@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -268,9 +269,13 @@ func TestAnthropicResponsesInvoker_UpstreamErrorTranslated(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for upstream 429")
 	}
-	// Status prefix must survive for engine.getErrorCode, body becomes Responses envelope
+	// Status prefix must survive for legacy log/retry rules, and structured error must preserve code & kind
 	if !strings.Contains(err.Error(), "upstream error: status 429") {
 		t.Errorf("status prefix lost: %v", err)
+	}
+	var gwErr *core.GatewayError
+	if !errors.As(err, &gwErr) || gwErr.Kind != core.ErrorKindUpstream || core.HTTPStatusCode(err) != http.StatusTooManyRequests {
+		t.Errorf("expected structured upstream 429 GatewayError, got %T (%v)", err, err)
 	}
 	if !strings.Contains(err.Error(), `"type":"rate_limit_error"`) || !strings.Contains(err.Error(), "slow down") {
 		t.Errorf("anthropic error not translated into envelope: %v", err)

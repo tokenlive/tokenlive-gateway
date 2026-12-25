@@ -47,10 +47,7 @@ func (f *CreditsCheckFilter) OnRequest(gctx *core.GatewayContext) error {
 
 	// billing policy is required for all users
 	if gctx.Policy == nil || gctx.Policy.Billing == nil {
-		return &HTTPError{
-			Code:    http.StatusForbidden,
-			Message: "Model pricing not configured. Please contact your administrator.",
-		}
+		return core.NewClientError(http.StatusForbidden, "Model pricing not configured. Please contact your administrator.")
 	}
 
 	// skip credit check for tenants
@@ -61,10 +58,7 @@ func (f *CreditsCheckFilter) OnRequest(gctx *core.GatewayContext) error {
 	// check API key balance
 	if err := f.creditsChecker.CheckCredits(gctx.Ctx, gctx.APIKey); err != nil {
 		// insufficient credits
-		return &HTTPError{
-			Code:    http.StatusTooManyRequests,
-			Message: "Credits exceeded. Please contact your administrator to recharge.",
-		}
+		return core.NewClientError(http.StatusTooManyRequests, "Credits exceeded. Please contact your administrator to recharge.")
 	}
 
 	return nil

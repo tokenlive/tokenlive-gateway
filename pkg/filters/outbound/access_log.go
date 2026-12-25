@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -205,13 +206,10 @@ func (f *AccessLogFilter) buildAccessLogItem(gctx *core.GatewayContext) AccessLo
 	}
 
 	errMsg := ""
-	statusCode := int16(200)
-	if errors.Is(gctx.Err, core.ErrClientDisconnected) {
+	statusCode := int16(http.StatusOK)
+	if gctx.Err != nil {
 		errMsg = gctx.Err.Error()
-		statusCode = int16(499)
-	} else if gctx.Err != nil {
-		errMsg = gctx.Err.Error()
-		statusCode = int16(500)
+		statusCode = int16(core.HTTPStatusCode(gctx.Err))
 	}
 
 	isStreamVal := uint8(0)

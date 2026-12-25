@@ -2,6 +2,7 @@ package providers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -103,9 +104,8 @@ func responsesReplyModel(gctx *core.GatewayContext) string {
 	return gctx.Model
 }
 
-// enrichAnthropicError rewrites the upstream error body into the Responses error
-// envelope inside the error string, keeping the "upstream error: status N" prefix
-// that engine.getErrorCode parses. Falls back to the original error otherwise.
+// enrichAnthropicError replaces the upstream error body with the Responses error envelope
+// on structured upstream errors while preserving status and Error() format compatibility.
 func enrichAnthropicError(err error, upstreamBody []byte) error {
 	if len(upstreamBody) == 0 {
 		return err
@@ -114,11 +114,11 @@ func enrichAnthropicError(err error, upstreamBody []byte) error {
 	if !ok {
 		return err
 	}
-	status := 0
-	if _, scanErr := fmt.Sscanf(err.Error(), "upstream error: status %d", &status); scanErr != nil || status == 0 {
-		return err
+	var gwErr *core.GatewayError
+	if errors.As(err, &gwErr) && gwErr.Kind == core.ErrorKindUpstream && gwErr.StatusCode > 0 {
+		return gwErr.WithUpstreamBody(converted)
 	}
-	return fmt.Errorf("upstream error: status %d, body: %s", status, string(converted))
+	return err
 }
 
 func relayAnthropicResponsesStream(gctx *core.GatewayContext, src stream.UpstreamStream) error {

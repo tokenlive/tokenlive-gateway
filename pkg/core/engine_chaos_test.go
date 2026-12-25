@@ -2,6 +2,7 @@ package core_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -510,26 +511,41 @@ func TestChaosHarness_DisconnectPostTTFTAndRefund(t *testing.T) {
 	}
 
 	body := w.Body.String()
-	if !strings.Contains(body, `data: {"error": {"message":`) {
-		t.Errorf("expected OpenAI error format in body, got %q", body)
+	foundOpenAIError := false
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var payload struct {
+			Error struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+			} `json:"error"`
+		}
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &payload) == nil &&
+			payload.Error.Type == "upstream_error" && payload.Error.Message != "" {
+			foundOpenAIError = true
+			break
+		}
 	}
-	if !strings.Contains(body, `"type": "upstream_error"`) {
-		t.Errorf("expected upstream_error type inside error event, got %q", body)
+	if !foundOpenAIError {
+		t.Errorf("expected OpenAI upstream_error SSE payload in body, got %q", body)
 	}
 
 	store.mu.Lock()
 	incrs := store.incrs
+	refunds := store.refunds
 	store.mu.Unlock()
 
 	expectedKey := ":gpt-4:token-limit:1m0s"
-	incredTokens := incrs[expectedKey]
 	// Body: `{"model":"gpt-4","stream":true,"messages":[]}`
 	// length = 45 -> EstimateInputTokens = 45/4 = 11.
-	// 已传输的字符是 "hello" (5个字符)，按默认 ratio 0.6 估算 completion tokens = 5 * 0.6 = 3.
-	// 由于 input tokens 在 limit.go 中被锁定为 11（防中断退费漏洞），所以实际总消耗为 11 + 3 = 14.
-	// 预估扣减 11，所以追加扣减了 3，总计 incred 应该是 14.
-	if incredTokens != 14 {
-		t.Errorf("expected 14 total incred tokens for key %s, got %d", expectedKey, incredTokens)
+	// 上游主动断连属于非 billable 失败，settleLegacyLimits 必须与 reservation 对齐退回全部预扣额度 11。
+	if incrs[expectedKey] != 11 {
+		t.Errorf("expected 11 pre-charged tokens for key %s, got %d", expectedKey, incrs[expectedKey])
+	}
+	if refunds[expectedKey] != 11 {
+		t.Errorf("expected 11 refunded tokens for key %s on non-billable upstream disconnect, got %d", expectedKey, refunds[expectedKey])
 	}
 }
 
@@ -857,7 +873,25 @@ func TestChaosHarness_MessagesStreamDisconnect(t *testing.T) {
 	if !strings.Contains(body, `event: error`) {
 		t.Errorf("expected event: error in body, got %q", body)
 	}
-	if !strings.Contains(body, `"type": "error"`) || !strings.Contains(body, `"error": {"type": "upstream_error"`) {
+	foundAnthropicError := false
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var payload struct {
+			Type  string `json:"type"`
+			Error struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &payload) == nil &&
+			payload.Type == "error" && payload.Error.Type == "upstream_error" {
+			foundAnthropicError = true
+			break
+		}
+	}
+	if !foundAnthropicError {
 		t.Errorf("expected Anthropic error structure in body, got %q", body)
 	}
 }

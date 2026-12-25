@@ -47,10 +47,7 @@ func (f *MetricsFilter) OnResponse(gctx *core.GatewayContext) error {
 		return nil
 	}
 
-	ctx := gctx.Ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx := gctx.DetachedContext()
 
 	// extract common labels (cached)
 	labels := f.extractor.ExtractLabels(gctx)

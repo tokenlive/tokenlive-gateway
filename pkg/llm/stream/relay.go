@@ -325,7 +325,7 @@ func resolveIdleTimeout(gctx *core.GatewayContext, override *time.Duration) time
 }
 
 func classifyReadError(gctx *core.GatewayContext, src UpstreamStream, readErr error) error {
-	clientCanceled := isClientCanceled(gctx)
+	clientCanceled := gctx.IsClientCanceled()
 	if gctx != nil && gctx.Delivery.Completed && clientCanceled {
 		return nil
 	}
@@ -341,10 +341,6 @@ func classifyReadError(gctx *core.GatewayContext, src UpstreamStream, readErr er
 		return fmt.Errorf("%w: %w", core.ErrClientDisconnected, readErr)
 	}
 	return fmt.Errorf("read upstream stream: %w", readErr)
-}
-
-func isClientCanceled(gctx *core.GatewayContext) bool {
-	return gctx != nil && gctx.Request != nil && gctx.Request.Context().Err() != nil
 }
 
 func writeOutboundFrame(w io.Writer, frame OutboundFrame) (int, error) {

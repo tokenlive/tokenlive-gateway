@@ -14,13 +14,16 @@ import (
 	"github.com/tokenlive/tokenlive-gateway/pkg/events"
 	"github.com/tokenlive/tokenlive-gateway/pkg/limiter"
 	"github.com/tokenlive/tokenlive-gateway/pkg/policy"
+	"go.uber.org/zap"
 )
 
 type mockPublisher struct {
 	published []*events.OpsEvent
+	contexts  []context.Context
 }
 
 func (m *mockPublisher) Publish(ctx context.Context, event *events.OpsEvent) error {
+	m.contexts = append(m.contexts, ctx)
 	m.published = append(m.published, event)
 	return nil
 }
@@ -527,6 +530,29 @@ func TestEventPublishFilter_OnResponse(t *testing.T) {
 		expectedMsg := "endpoint failover: [1] ep-1 (provider-a) failed: bad gateway -> [2] ep-2 (provider-b) failed: internal server error -> [3] ep-3 (provider-c) succeeded"
 		if endpointFailoverEvt.Message != expectedMsg {
 			t.Errorf("expected Message to be %q, got %q", expectedMsg, endpointFailoverEvt.Message)
+		}
+	})
+
+	t.Run("uses detached context when request context canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		pub := &mockPublisher{}
+		f := NewEventPublishFilter(pub, zap.NewNop())
+		gctx := &core.GatewayContext{
+			Ctx:              ctx,
+			Model:            "gpt-4",
+			AttemptCount:     1,
+			SelectedEndpoint: &core.Endpoint{ID: "ep-1", Provider: "openai"},
+			Err:              errors.New("upstream error"),
+		}
+		if err := f.OnResponse(gctx); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(pub.contexts) != 1 {
+			t.Fatalf("expected 1 published event, got %d", len(pub.contexts))
+		}
+		if pub.contexts[0].Err() != nil {
+			t.Fatalf("expected detached context, got %v", pub.contexts[0].Err())
 		}
 	})
 }

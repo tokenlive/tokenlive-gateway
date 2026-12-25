@@ -201,12 +201,15 @@ func TestAttemptObserver_ClusterSlowSuccessStillReturnsSuccessAndLatency(t *test
 	}
 }
 
-func runObservedHedgeSub(hi *HedgingInvoker, g *core.GatewayContext, ep *core.Endpoint, ctx context.Context) *hedgingSession {
-	ctx, cancel := context.WithCancel(ctx)
+func runObservedHedgeSub(hi *HedgingInvoker, g *core.GatewayContext, ep *core.Endpoint, ctx context.Context, cause error) *hedgingSession {
+	ctx, cancel := context.WithCancelCause(ctx)
+	if cause != nil {
+		cancel(cause)
+	}
 	session := &hedgingSession{mainWriter: httptest.NewRecorder(), winnerChan: make(chan string, 2),
 		failuresChan: make(chan error, 2), completed: map[string]chan struct{}{ep.ID: make(chan struct{})}}
 	hi.invokeSub(g, ep, ctx, cancel, session, nil)
-	cancel()
+	cancel(nil)
 	return session
 }
 
@@ -214,13 +217,14 @@ func TestAttemptObserver_HedgeErrorsKeepManagerMatching(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		err     error
+		cause   error
 		matcher string
 		want    core.CircuitState
 	}{
-		{"loser cancel matched", context.Canceled, "context canceled", core.CircuitOpen},
-		{"loser cancel unmatched", context.Canceled, "other", core.CircuitHalfOpen},
-		{"disconnect matched", core.ErrClientDisconnected, "client disconnected", core.CircuitOpen},
-		{"nonretryable matched", &nonRetryableTestError{message: "rejected"}, "rejected", core.CircuitOpen},
+		{"loser cancel ignored even if matched", context.Canceled, errHedgeLoserCanceled, "context canceled", core.CircuitHalfOpen},
+		{"disconnect ignored even if matched", core.ErrClientDisconnected, nil, "client disconnected", core.CircuitHalfOpen},
+		{"nonretryable matched", &nonRetryableTestError{message: "rejected"}, nil, "rejected", core.CircuitOpen},
+		{"upstream error matched", errors.New("boom"), nil, "boom", core.CircuitOpen},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ep := &core.Endpoint{ID: "ep", Provider: "provider", Model: "model", ProviderImpl: &fixedErrorProvider{err: tc.err}}
@@ -230,12 +234,15 @@ func TestAttemptObserver_HedgeErrorsKeepManagerMatching(t *testing.T) {
 			g := newTestGatewayContext()
 			defer core.ReleaseContext(g)
 			g.Policy = observerPolicy("", tc.matcher)
-			s := runObservedHedgeSub(hi, g, ep, context.Background())
-			if len(s.failuresChan) != 1 || s.lastFailure == nil {
+			s := runObservedHedgeSub(hi, g, ep, context.Background(), tc.cause)
+			if len(s.failuresChan) != 1 {
 				t.Fatal("对冲失败编排丢失")
 			}
+			if tc.cause != errHedgeLoserCanceled && s.lastFailure == nil {
+				t.Fatal("非败者取消失败必须记录 lastFailure")
+			}
 			if manager.GetState(ep.ID) != tc.want || manager.GetState("provider:model") != tc.want {
-				t.Fatal("对冲错误应全部交由 Manager 匹配，不能提前忽略")
+				t.Fatalf("got state=%v/%v, want %v", manager.GetState(ep.ID), manager.GetState("provider:model"), tc.want)
 			}
 			if len(store.latency) != 0 || len(store.ttft) != 0 {
 				t.Fatal("对冲失败不应写惩罚")
@@ -257,7 +264,7 @@ func TestAttemptObserver_HedgeSuccessOnlyRecordsRTT(t *testing.T) {
 	g.Policy = observerPolicy("", "slow call")
 	g.Policy.CircuitBreakPolicies[0].SlowCallMetric = "TTFT"
 	g.Policy.CircuitBreakPolicies[0].SlowCallDurationThreshold = 1
-	s := runObservedHedgeSub(hi, g, ep, context.Background())
+	s := runObservedHedgeSub(hi, g, ep, context.Background(), nil)
 	if s.winnerID != ep.ID || manager.GetState(ep.ID) != core.CircuitHalfOpen {
 		t.Fatal("对冲成功不应评估慢调用")
 	}

@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -250,7 +249,7 @@ func (e *Engine) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	// smart request shapes return 400 instead of 500 no pipeline matched.
 	if e.smartRouter != nil {
 		if err := e.smartRouter.Prepare(gctx); err != nil {
-			e.writeError(w, e.getErrorCode(err), err, gctx)
+			e.writeError(w, HTTPStatusCode(err), err, gctx)
 			return
 		}
 	}
@@ -307,12 +306,7 @@ func (e *Engine) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		(invokeErr == nil || (gctx.UpstreamResponse != nil && gctx.UpstreamResponse.StatusCode == http.StatusNotFound)) &&
 		e.stateStore != nil &&
 		gctx.InteractionID != "" {
-		delCtx := gctx.Ctx
-		if delCtx == nil {
-			delCtx = context.Background()
-		} else if delCtx.Err() != nil {
-			delCtx = context.WithoutCancel(delCtx)
-		}
+		delCtx := gctx.DetachedContext()
 		if err := e.stateStore.DeleteInteractionBinding(delCtx, gctx.InteractionID); err != nil {
 			if l := gctx.Logger(e.logger); l != nil {
 				l.Warn("failed to delete interaction binding",
@@ -352,54 +346,15 @@ func (e *Engine) HandleRequest(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			gctx.Logger(e.logger).Error("stream reading interrupted, connection silently closed", zap.Error(gctx.Err))
-			if gctx.RequestType == RequestTypeResponses {
-				respID := gctx.Delivery.ResponseID
-				if respID == "" {
-					respID = "resp_err_interrupted"
-				}
-				modelName := gctx.Delivery.ResponseModel
-				if modelName == "" {
-					modelName = gctx.Model
-				}
-				now := time.Now().Unix()
-
-				errEvent := map[string]interface{}{
-					"type": "response.done",
-					"response": map[string]interface{}{
-						"id":         respID,
-						"object":     "response",
-						"created_at": now,
-						"status":     "failed",
-						"model":      modelName,
-						"error": map[string]interface{}{
-							"message": gctx.Err.Error(),
-							"type":    "upstream_error",
-						},
-					},
-				}
-				if data, err := json.Marshal(errEvent); err == nil {
-					payload := fmt.Sprintf("\nevent: response.done\ndata: %s\n\n", string(data))
-					_, _ = fmt.Fprintf(gctx.ResponseWriter, "%s", payload)
-				}
-
-				errEvent["type"] = "response.completed"
-				if data, err := json.Marshal(errEvent); err == nil {
-					payload := fmt.Sprintf("\nevent: response.completed\ndata: %s\n\n", string(data))
-					_, _ = fmt.Fprintf(gctx.ResponseWriter, "%s", payload)
-				}
-			} else {
-				// Attempt to write a final SSE error frame to deliver the real error to the client
-				formatter := ErrorFormatterForRequestType(gctx.RequestType)
-				payload := formatter.FormatSSE(e.getErrorCode(gctx.Err), gctx.Err)
-				_, _ = fmt.Fprintf(gctx.ResponseWriter, "\n%s", payload)
-			}
+			payload := FormatSSEError(gctx.RequestType, HTTPStatusCode(gctx.Err), gctx.Err, streamErrorMetaFromContext(gctx))
+			_, _ = fmt.Fprintf(gctx.ResponseWriter, "\n%s", payload)
 
 			if flusher, ok := gctx.ResponseWriter.(http.Flusher); ok {
 				flusher.Flush()
 			}
 			return
 		}
-		e.writeError(w, e.getErrorCode(gctx.Err), gctx.Err, gctx)
+		e.writeError(w, HTTPStatusCode(gctx.Err), gctx.Err, gctx)
 		return
 	}
 
@@ -425,7 +380,7 @@ func (e *Engine) rejectInbound(w http.ResponseWriter, pipe *Pipeline, gctx *Gate
 			}
 		}
 	}
-	e.writeError(w, e.getErrorCode(err), err, gctx)
+	e.writeError(w, HTTPStatusCode(err), err, gctx)
 }
 
 func (e *Engine) resolveControlInteractionBinding(gctx *GatewayContext) error {
@@ -522,12 +477,7 @@ func (e *Engine) prepareCreateInteractionBinding(gctx *GatewayContext, logicalMo
 			}
 			upstreamKeyHash = HashUpstreamKey(gctx.SelectedEndpoint.APIKey)
 		}
-		saveCtx := gctx.Ctx
-		if saveCtx == nil {
-			saveCtx = context.Background()
-		} else if saveCtx.Err() != nil {
-			saveCtx = context.WithoutCancel(saveCtx)
-		}
+		saveCtx := gctx.DetachedContext()
 		binding := &InteractionBinding{
 			InteractionID:   interactionID,
 			EndpointID:      endpointID,

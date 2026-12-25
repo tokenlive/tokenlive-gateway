@@ -40,12 +40,12 @@ func (f *ValidateFilter) OnRequest(gctx *core.GatewayContext) error {
 		if err := json.Unmarshal(gctx.RawBody, &agentReq); err == nil &&
 			strings.TrimSpace(agentReq.Agent) != "" &&
 			strings.TrimSpace(agentReq.Model) == "" {
-			return &HTTPError{Code: http.StatusBadRequest, Message: "agent interactions are not supported; model is required"}
+			return core.NewClientError(http.StatusBadRequest, "agent interactions are not supported; model is required")
 		}
 	}
 
 	if gctx.Model == "" {
-		return &HTTPError{Code: http.StatusBadRequest, Message: "model is required"}
+		return core.NewClientError(http.StatusBadRequest, "model is required")
 	}
 
 	// toC: fall back to userTenant when tenant is empty
@@ -56,10 +56,10 @@ func (f *ValidateFilter) OnRequest(gctx *core.GatewayContext) error {
 
 	valid, err := f.validator.ValidateModel(gctx.Ctx, gctx.Model, tenant, gctx.UserID)
 	if err != nil {
-		return &HTTPError{Code: http.StatusBadRequest, Message: "failed to validate model: " + err.Error()}
+		return core.NewClientError(http.StatusBadRequest, "failed to validate model: "+err.Error())
 	}
 	if !valid {
-		return &HTTPError{Code: http.StatusBadRequest, Message: "unknown model: " + gctx.Model}
+		return core.NewClientError(http.StatusBadRequest, "unknown model: "+gctx.Model)
 	}
 
 	if gctx.RequestType == core.RequestTypeGeminiInteractions {
@@ -73,17 +73,17 @@ func (f *ValidateFilter) OnRequest(gctx *core.GatewayContext) error {
 				Messages []json.RawMessage `json:"messages"`
 			}
 			if err := json.Unmarshal(gctx.RawBody, &body); err != nil {
-				return &HTTPError{Code: http.StatusBadRequest, Message: "invalid JSON body"}
+				return core.NewClientError(http.StatusBadRequest, "invalid JSON body")
 			}
 			if len(body.Messages) == 0 {
-				return &HTTPError{Code: http.StatusBadRequest, Message: "messages is required and must not be empty"}
+				return core.NewClientError(http.StatusBadRequest, "messages is required and must not be empty")
 			}
 		case core.RequestTypeMessages:
 			return f.validateAnthropicMessages(gctx.RawBody)
 		case core.RequestTypeResponses:
 			var body interface{}
 			if err := json.Unmarshal(gctx.RawBody, &body); err != nil {
-				return &HTTPError{Code: http.StatusBadRequest, Message: "invalid JSON body"}
+				return core.NewClientError(http.StatusBadRequest, "invalid JSON body")
 			}
 		case core.RequestTypeGeminiGenerateContent:
 			return f.validateGeminiGenerateContent(gctx.RawBody)
@@ -98,16 +98,16 @@ func (f *ValidateFilter) validateAnthropicMessages(body []byte) error {
 		MaxTokens *int              `json:"max_tokens"` // pointer to distinguish omitted vs explicit 0
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
-		return &HTTPError{Code: http.StatusBadRequest, Message: "invalid JSON body"}
+		return core.NewClientError(http.StatusBadRequest, "invalid JSON body")
 	}
 	if len(req.Messages) == 0 {
-		return &HTTPError{Code: http.StatusBadRequest, Message: "messages is required and must not be empty"}
+		return core.NewClientError(http.StatusBadRequest, "messages is required and must not be empty")
 	}
 	if req.MaxTokens == nil {
-		return &HTTPError{Code: http.StatusBadRequest, Message: "max_tokens is required"}
+		return core.NewClientError(http.StatusBadRequest, "max_tokens is required")
 	}
 	if *req.MaxTokens <= 0 {
-		return &HTTPError{Code: http.StatusBadRequest, Message: "max_tokens must be positive"}
+		return core.NewClientError(http.StatusBadRequest, "max_tokens must be positive")
 	}
 	return nil
 }
@@ -117,10 +117,10 @@ func (f *ValidateFilter) validateGeminiGenerateContent(body []byte) error {
 		Contents []json.RawMessage `json:"contents"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
-		return &HTTPError{Code: http.StatusBadRequest, Message: "invalid JSON body"}
+		return core.NewClientError(http.StatusBadRequest, "invalid JSON body")
 	}
 	if len(req.Contents) == 0 {
-		return &HTTPError{Code: http.StatusBadRequest, Message: "contents is required and must not be empty"}
+		return core.NewClientError(http.StatusBadRequest, "contents is required and must not be empty")
 	}
 	return nil
 }
@@ -130,10 +130,10 @@ func (f *ValidateFilter) validateGeminiInteractions(gctx *core.GatewayContext) e
 	case core.InteractionOpCreate:
 		trimmedBody := bytes.TrimSpace(gctx.RawBody)
 		if len(trimmedBody) == 0 {
-			return &HTTPError{Code: http.StatusBadRequest, Message: "request body is required"}
+			return core.NewClientError(http.StatusBadRequest, "request body is required")
 		}
 		if trimmedBody[0] != '{' {
-			return &HTTPError{Code: http.StatusBadRequest, Message: "invalid JSON body"}
+			return core.NewClientError(http.StatusBadRequest, "invalid JSON body")
 		}
 		var req struct {
 			Input      json.RawMessage `json:"input"`
@@ -141,7 +141,7 @@ func (f *ValidateFilter) validateGeminiInteractions(gctx *core.GatewayContext) e
 			Background bool            `json:"background"`
 		}
 		if err := json.Unmarshal(trimmedBody, &req); err != nil {
-			return &HTTPError{Code: http.StatusBadRequest, Message: "invalid JSON body"}
+			return core.NewClientError(http.StatusBadRequest, "invalid JSON body")
 		}
 		if err := validateInteractionInput(req.Input); err != nil {
 			return err
@@ -152,42 +152,42 @@ func (f *ValidateFilter) validateGeminiInteractions(gctx *core.GatewayContext) e
 			store = gctx.InteractionStore
 		}
 		if background && store != nil && !*store {
-			return &HTTPError{Code: http.StatusBadRequest, Message: "background execution requires store=true"}
+			return core.NewClientError(http.StatusBadRequest, "background execution requires store=true")
 		}
 		return nil
 	case core.InteractionOpGet, core.InteractionOpCancel, core.InteractionOpDelete:
 		if strings.TrimSpace(gctx.InteractionID) == "" {
-			return &HTTPError{Code: http.StatusBadRequest, Message: "interaction_id is required"}
+			return core.NewClientError(http.StatusBadRequest, "interaction_id is required")
 		}
 		return nil
 	default:
-		return &HTTPError{Code: http.StatusBadRequest, Message: "unsupported interaction operation"}
+		return core.NewClientError(http.StatusBadRequest, "unsupported interaction operation")
 	}
 }
 
 func validateInteractionInput(raw json.RawMessage) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return &HTTPError{Code: http.StatusBadRequest, Message: "input is required and must not be empty"}
+		return core.NewClientError(http.StatusBadRequest, "input is required and must not be empty")
 	}
 	switch trimmed[0] {
 	case '"':
 		var s string
 		if err := json.Unmarshal(trimmed, &s); err != nil || s == "" {
-			return &HTTPError{Code: http.StatusBadRequest, Message: "input is required and must not be empty"}
+			return core.NewClientError(http.StatusBadRequest, "input is required and must not be empty")
 		}
 	case '[':
 		var arr []json.RawMessage
 		if err := json.Unmarshal(trimmed, &arr); err != nil || len(arr) == 0 {
-			return &HTTPError{Code: http.StatusBadRequest, Message: "input is required and must not be empty"}
+			return core.NewClientError(http.StatusBadRequest, "input is required and must not be empty")
 		}
 	case '{':
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal(trimmed, &obj); err != nil {
-			return &HTTPError{Code: http.StatusBadRequest, Message: "invalid input object"}
+			return core.NewClientError(http.StatusBadRequest, "invalid input object")
 		}
 	default:
-		return &HTTPError{Code: http.StatusBadRequest, Message: "input must be a string, array, or object"}
+		return core.NewClientError(http.StatusBadRequest, "input must be a string, array, or object")
 	}
 	return nil
 }

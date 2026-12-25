@@ -13,6 +13,16 @@ import (
 	"go.uber.org/zap"
 )
 
+// errHedgeLoserCanceled distinguishes canceling a slower hedged sub-call from downstream disconnects.
+var errHedgeLoserCanceled = errors.New("hedge loser canceled")
+
+func sessionCancelErr(gctx *core.GatewayContext, sessionCtx context.Context) error {
+	if gctx.IsClientCanceled() {
+		return fmt.Errorf("%w: %w", core.ErrClientDisconnected, gctx.Request.Context().Err())
+	}
+	return sessionCtx.Err()
+}
+
 // HedgingInvoker issues delayed parallel (hedged) calls.
 type HedgingInvoker struct {
 	discovery         core.Discovery
@@ -125,10 +135,10 @@ func (hi *HedgingInvoker) Invoke(gctx *core.GatewayContext) error {
 		completed:     map[string]chan struct{}{epA.ID: make(chan struct{}), epB.ID: make(chan struct{})},
 	}
 
-	ctxA, cancelA := context.WithCancel(sessionCtx)
-	defer cancelA()
-	ctxB, cancelB := context.WithCancel(sessionCtx)
-	defer cancelB()
+	ctxA, cancelA := context.WithCancelCause(sessionCtx)
+	defer cancelA(nil)
+	ctxB, cancelB := context.WithCancelCause(sessionCtx)
+	defer cancelB(nil)
 
 	// Sub-calls can outlive Invoke after the loser is canceled. Never let them
 	// read a pooled caller context while its owner is resetting it.
@@ -154,7 +164,7 @@ func (hi *HedgingInvoker) Invoke(gctx *core.GatewayContext) error {
 				return err
 			}
 		case <-sessionCtx.Done():
-			return sessionCtx.Err()
+			return sessionCancelErr(gctx, sessionCtx)
 		}
 	}
 
@@ -180,7 +190,7 @@ func (hi *HedgingInvoker) Invoke(gctx *core.GatewayContext) error {
 		gctx.Logger(hi.logger).Warn("sub-call A failed early, starting sub-call B immediately", zap.Error(errA))
 		go hi.invokeSub(&requestBase, epB, ctxB, cancelB, session, nil)
 	case <-sessionCtx.Done():
-		return sessionCtx.Err()
+		return sessionCancelErr(gctx, sessionCtx)
 	}
 
 	// Wait for race outcome if winner not yet set
@@ -229,7 +239,7 @@ func (hi *HedgingInvoker) Invoke(gctx *core.GatewayContext) error {
 				return fmt.Errorf("all hedging channels failed, last error: %w", finalErr)
 			}
 		case <-sessionCtx.Done():
-			return sessionCtx.Err()
+			return sessionCancelErr(gctx, sessionCtx)
 		}
 	}
 
@@ -237,9 +247,9 @@ func (hi *HedgingInvoker) Invoke(gctx *core.GatewayContext) error {
 	session.mu.Lock()
 	winnerID := session.winnerID
 	if winnerID == epA.ID {
-		cancelB()
+		cancelB(errHedgeLoserCanceled)
 	} else {
-		cancelA()
+		cancelA(errHedgeLoserCanceled)
 	}
 	session.mu.Unlock()
 
@@ -248,7 +258,12 @@ func (hi *HedgingInvoker) Invoke(gctx *core.GatewayContext) error {
 	select {
 	case <-session.completed[winnerID]:
 	case <-sessionCtx.Done():
-		return sessionCtx.Err()
+		// Give the winning sub-call a brief window to copy final usage/delivery before returning disconnect.
+		select {
+		case <-session.completed[winnerID]:
+		case <-time.After(100 * time.Millisecond):
+			return sessionCancelErr(gctx, sessionCtx)
+		}
 	}
 	gctx.Logger(hi.logger).Info("hedging execution finished", zap.String("winner", winnerID))
 
@@ -283,6 +298,9 @@ func (hi *HedgingInvoker) Invoke(gctx *core.GatewayContext) error {
 		}
 	}
 
+	if winnerGctx.UpstreamError == nil && gctx.IsClientCanceled() && !winnerGctx.Delivery.Completed {
+		return sessionCancelErr(gctx, sessionCtx)
+	}
 	return winnerGctx.UpstreamError
 }
 
@@ -332,7 +350,7 @@ func (hi *HedgingInvoker) invokeSub(
 	gctx *core.GatewayContext,
 	ep *core.Endpoint,
 	ctx context.Context,
-	cancel context.CancelFunc,
+	cancel context.CancelCauseFunc,
 	session *hedgingSession,
 	onUpstreamStart func(),
 ) {
@@ -347,10 +365,11 @@ func (hi *HedgingInvoker) invokeSub(
 		header:   make(http.Header),
 	}
 
-	// Clone request context with cancellable childCtx
+	// Keep childGctx.Request pointing at the real downstream request so IsClientCanceled()
+	// never confuses a hedge-loser cancellation with a client disconnect.
 	childGctx := &core.GatewayContext{
 		Ctx:               ctx,
-		Request:           gctx.Request.WithContext(ctx),
+		Request:           gctx.Request,
 		GovernanceRequest: gctx.GovernanceRequest,
 		ResponseWriter:    hw,
 		RawBody:           gctx.RawBody,
@@ -387,7 +406,7 @@ func (hi *HedgingInvoker) invokeSub(
 		case session.failuresChan <- acquireErr:
 		default:
 		}
-		cancel()
+		cancel(nil)
 		return
 	}
 	defer observed.release()
@@ -400,30 +419,38 @@ func (hi *HedgingInvoker) invokeSub(
 		)
 	}
 	err := NewProviderInvoker(ep.ProviderImpl, ep).Invoke(childGctx)
-	if err != nil && childGctx.UpstreamError == nil {
-		childGctx.UpstreamError = err
-	}
-	childGctx.RecordAttempt(err == nil)
-
 	if err != nil {
-		session.mu.Lock()
-		session.lastFailure = childGctx
-		var dialectRejection core.ChatDialectError
-		smartRejection := childGctx.Sensitive && (isExplicitlyNonRetryable(err) || childGctx.UpstreamResponse != nil &&
-			childGctx.UpstreamResponse.StatusCode >= 400 && childGctx.UpstreamResponse.StatusCode < 500 &&
-			childGctx.UpstreamResponse.StatusCode != http.StatusTooManyRequests)
-		if session.terminalFailure == nil && (errors.As(err, &dialectRejection) || smartRejection) {
-			session.terminalFailure = childGctx
+		loserCanceled := errors.Is(context.Cause(ctx), errHedgeLoserCanceled) || errors.Is(err, errHedgeLoserCanceled)
+		clientDisconnected := errors.Is(err, core.ErrClientDisconnected) || (!loserCanceled && childGctx.IsClientCanceled())
+		if clientDisconnected && !errors.Is(err, core.ErrClientDisconnected) {
+			err = fmt.Errorf("%w: %w", core.ErrClientDisconnected, err)
 		}
-		session.mu.Unlock()
+		if !loserCanceled || childGctx.UpstreamError == nil {
+			childGctx.UpstreamError = err
+		}
+		childGctx.RecordAttempt(clientDisconnected || loserCanceled)
+
+		if !loserCanceled {
+			session.mu.Lock()
+			session.lastFailure = childGctx
+			var dialectRejection core.ChatDialectError
+			smartRejection := childGctx.Sensitive && (isExplicitlyNonRetryable(err) || childGctx.UpstreamResponse != nil &&
+				childGctx.UpstreamResponse.StatusCode >= 400 && childGctx.UpstreamResponse.StatusCode < 500 &&
+				childGctx.UpstreamResponse.StatusCode != http.StatusTooManyRequests)
+			if session.terminalFailure == nil && (errors.As(err, &dialectRejection) || smartRejection) {
+				session.terminalFailure = childGctx
+			}
+			session.mu.Unlock()
+		}
 		observed.hedgedOutcome(err)
 		select {
 		case session.failuresChan <- err:
 		default:
 		}
-		cancel()
+		cancel(nil)
 		return
 	}
+	childGctx.RecordAttempt(true)
 
 	// Success (non-stream complete, or stream already flushed via writer)
 	observed.hedgedOutcome(nil)
@@ -475,7 +502,7 @@ func (s *hedgingSession) terminalError(g *core.GatewayContext) error {
 	if failed.UpstreamResponse != nil {
 		code = failed.UpstreamResponse.StatusCode
 	}
-	return &smartHTTPError{status: code, reason: "upstream rejected smart routing request"}
+	return core.NewClientError(code, "upstream rejected smart routing request")
 }
 
 // claimWinner marks this child as the race winner (first-write wins).

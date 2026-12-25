@@ -1243,14 +1243,17 @@ func TestClusterInvoker_PreviousInteractionUnboundSingleVsMulti(t *testing.T) {
 
 		err := ci.Invoke(gctx)
 		if err == nil {
-			t.Fatal("expected 404 InteractionHTTPError, got nil")
+			t.Fatal("expected 404 GatewayError, got nil")
 		}
-		var httpErr *core.InteractionHTTPError
+		var httpErr *core.GatewayError
 		if !errors.As(err, &httpErr) {
-			t.Fatalf("expected *core.InteractionHTTPError, got %T (%v)", err, err)
+			t.Fatalf("expected *core.GatewayError, got %T (%v)", err, err)
 		}
-		if httpErr.Code() != http.StatusNotFound {
-			t.Fatalf("expected HTTP status 404, got %d", httpErr.Code())
+		if core.HTTPStatusCode(err) != http.StatusNotFound {
+			t.Fatalf("expected HTTP status 404, got %d", core.HTTPStatusCode(err))
+		}
+		if !core.ShouldBypassDegrade(err) {
+			t.Fatal("expected interaction 404 to bypass degrade")
 		}
 		if gctx.FatalErr == nil {
 			t.Fatal("expected gctx.FatalErr != nil")
@@ -1653,4 +1656,58 @@ func TestClusterInvoker_PinnedEndpointRetryPolicyPreservesUpstreamErrorAndTeleme
 			t.Fatalf("expected SelectedEndpoint APIKey key-a, got %v", gctx.SelectedEndpoint)
 		}
 	})
+}
+
+func TestClusterInvoker_BackoffRespectsClientCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls atomic.Int32
+	ep1 := &core.Endpoint{ID: "ep-1", Provider: "openai", Model: "gpt-4"}
+	ep2 := &core.Endpoint{ID: "ep-2", Provider: "openai", Model: "gpt-4"}
+	prov := &funcProvider{fn: func(g *core.GatewayContext) error {
+		calls.Add(1)
+		g.UpstreamResponse = &http.Response{StatusCode: http.StatusInternalServerError, Header: http.Header{}}
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+		}()
+		return core.NewUpstreamError(http.StatusInternalServerError, nil, true)
+	}}
+	ep1.ProviderImpl = prov
+	ep2.ProviderImpl = prov
+
+	ci := NewClusterInvoker(
+		&mockDiscovery{endpoints: []*core.Endpoint{ep1, ep2}},
+		nil,
+		map[string]core.LoadBalancer{"round_robin": &mockLoadBalancer{provider: prov}},
+		&policy.RetryPolicy{
+			Retry:      2,
+			BaseMs:     5000,
+			ErrorCodes: []string{"500"},
+		},
+		core.NewCircuitBreakerManager(),
+		newMockStateStore(),
+		zap.NewNop(),
+		nil,
+	)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+	gctx := core.AcquireContext(httptest.NewRecorder(), req)
+	defer core.ReleaseContext(gctx)
+	gctx.Model = "gpt-4"
+
+	start := time.Now()
+	err := ci.Invoke(gctx)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, core.ErrClientDisconnected) {
+		t.Fatalf("got err=%v, want ErrClientDisconnected", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected only 1 attempt before cancel during backoff, got %d", calls.Load())
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("backoff did not abort promptly on client cancel: %v", elapsed)
+	}
 }

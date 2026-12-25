@@ -93,6 +93,10 @@ func TestCall_4xx_WritesUpstreamBody(t *testing.T) {
 	if !strings.Contains(err.Error(), "status 400") {
 		t.Errorf("err = %v", err)
 	}
+	var gwErr *core.GatewayError
+	if !errors.As(err, &gwErr) || gwErr.Kind != core.ErrorKindUpstream || core.HTTPStatusCode(err) != http.StatusBadRequest {
+		t.Errorf("expected structured upstream 400 GatewayError, got %T (%v)", err, err)
+	}
 }
 
 func TestCall_Stream_NonSSE_Rejected(t *testing.T) {
@@ -604,5 +608,66 @@ func TestCall_MethodGetAndDeleteOmitBody(t *testing.T) {
 				t.Fatalf("body = %q, want %q", sawBody, tc.wantBodyString)
 			}
 		})
+	}
+}
+
+func TestCall_ClientCancelWrapsErrClientDisconnected(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+	gctx := &core.GatewayContext{
+		Ctx:       ctx,
+		Request:   req,
+		StartTime: time.Now(),
+	}
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		cancel()
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+
+	_, err := Call(gctx, Request{
+		Client: client,
+		URL:    "http://upstream.test/v1/chat/completions",
+		Body:   []byte(`{}`),
+		Header: make(http.Header),
+	})
+	if !errors.Is(err, core.ErrClientDisconnected) {
+		t.Fatalf("got err=%v, want ErrClientDisconnected", err)
+	}
+}
+
+func TestCall_FirstByteTimeoutTakesPrecedenceOverCancel(t *testing.T) {
+	ctx := context.Background()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+	gctx := &core.GatewayContext{
+		Ctx:       ctx,
+		Request:   req,
+		StartTime: time.Now(),
+		Policy: &policy.Policy{
+			InvocationPolicy: &policy.InvocationPolicy{
+				RetryPolicy: &policy.RetryPolicy{
+					ConnectTimeout: 10,
+					TtftTimeout:    15,
+					TotalTimeout:   1000,
+				},
+			},
+		},
+	}
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+
+	_, err := Call(gctx, Request{
+		Client: client,
+		URL:    "http://upstream.test/v1/chat/completions",
+		Body:   []byte(`{}`),
+		Header: make(http.Header),
+	})
+	if !errors.Is(err, core.ErrGatewayFirstByteTimeout) {
+		t.Fatalf("got err=%v, want ErrGatewayFirstByteTimeout", err)
+	}
+	if errors.Is(err, core.ErrClientDisconnected) {
+		t.Fatalf("first-byte timeout must not be misclassified as client disconnect: %v", err)
 	}
 }

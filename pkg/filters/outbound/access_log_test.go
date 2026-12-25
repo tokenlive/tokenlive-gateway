@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/viper"
 	"github.com/tokenlive/tokenlive-gateway/pkg/compensation"
 	"github.com/tokenlive/tokenlive-gateway/pkg/core"
+	"github.com/tokenlive/tokenlive-gateway/pkg/limiter"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -182,6 +183,37 @@ func TestAccessLogFilter_ClientDisconnectUsesInfoAndStatus499(t *testing.T) {
 	item := f.buildAccessLogItem(gctx)
 	if item.StatusCode != 499 {
 		t.Fatalf("expected client cancellation status 499, got %d", item.StatusCode)
+	}
+}
+
+func TestAccessLogFilter_RecordsActualHTTPStatusCodes(t *testing.T) {
+	f := NewAccessLogFilter(zap.NewNop(), nil, nil, nil, nil)
+	tests := []struct {
+		name string
+		err  error
+		want int16
+	}{
+		{"success", nil, 200},
+		{"client disconnect", fmt.Errorf("read: %w", core.ErrClientDisconnected), 499},
+		{"client 401", core.NewClientError(401, "unauthorized"), 401},
+		{"limiter 429", &limiter.HTTPError{Code: 429, Message: "rate limit"}, 429},
+		{"upstream 502", core.NewUpstreamError(502, []byte("bad gateway"), false), 502},
+		{"no available endpoint", core.ErrNoAvailableEndpoint, 503},
+		{"generic error", errors.New("boom"), 500},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gctx := &core.GatewayContext{
+				Model:     "gpt-4",
+				StartTime: time.Now(),
+				Err:       tc.err,
+			}
+			item := f.buildAccessLogItem(gctx)
+			if item.StatusCode != tc.want {
+				t.Errorf("StatusCode = %d, want %d", item.StatusCode, tc.want)
+			}
+		})
 	}
 }
 

@@ -15,14 +15,6 @@ const smartPromptVersion = "smart-routing-v1"
 
 var errSmartJudgeInputLimit = errors.New("judge_input_limit")
 
-type smartHTTPError struct {
-	status int
-	reason string
-}
-
-func (e *smartHTTPError) Error() string { return e.reason }
-func (e *smartHTTPError) Code() int     { return e.status }
-
 type smartRequest struct {
 	Stream             bool
 	StrictCapabilities bool
@@ -36,9 +28,9 @@ func parseSmartRequest(rt core.RequestType, body []byte) (*smartRequest, error) 
 func parseSmartTextRequest(rt core.RequestType, body []byte, allowStream bool) (*smartRequest, error) {
 	bad := func() (*smartRequest, error) {
 		if allowStream {
-			return nil, &smartHTTPError{http.StatusBadRequest, "composite models support only text chat completions without tools or structured output"}
+			return nil, core.NewClientError(http.StatusBadRequest, "composite models support only text chat completions without tools or structured output")
 		}
-		return nil, &smartHTTPError{http.StatusBadRequest, "smart models support only non-streaming text chat completions without tools"}
+		return nil, core.NewClientError(http.StatusBadRequest, "smart models support only non-streaming text chat completions without tools")
 	}
 	if rt != core.RequestTypeChatCompletion {
 		return bad()

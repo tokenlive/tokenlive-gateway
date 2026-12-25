@@ -32,7 +32,7 @@ func (r *SmartRouter) invokeDeterministic(g *core.GatewayContext, pipe *core.Pip
 		for key, values := range request.Header {
 			if compositerouting.AllowedHeader(key) {
 				if len(values) != 1 {
-					return &smartHTTPError{http.StatusBadRequest, "ambiguous business header"}
+					return core.NewClientError(http.StatusBadRequest, "ambiguous business header")
 				}
 				in.Headers[key] = values[0]
 			}
@@ -40,7 +40,7 @@ func (r *SmartRouter) invokeDeterministic(g *core.GatewayContext, pipe *core.Pip
 	}
 	plan, err := compositerouting.Select(g.SmartConfig.PlanConfig(), in)
 	if err != nil {
-		return &smartHTTPError{http.StatusServiceUnavailable, "invalid composite routing configuration"}
+		return core.NewGatewayError(http.StatusServiceUnavailable, "invalid composite routing configuration")
 	}
 	g.SmartRouting.Mode, g.SmartRouting.MatchedRuleID = plan.Mode, plan.MatchedRuleID
 	g.SmartRouting.MatchedModel, g.SmartRouting.Reason = plan.Target, plan.Reason
@@ -77,7 +77,7 @@ func (r *SmartRouter) invokeDeterministic(g *core.GatewayContext, pipe *core.Pip
 	g.Ctx = core.WithCompositeAttemptBudget(ctx, compositeMaxUpstreamAttempts)
 	defer func() { g.Ctx = originalCtx }()
 	seen := map[string]bool{}
-	lastErr := error(&smartHTTPError{http.StatusServiceUnavailable, "no eligible composite target"})
+	lastErr := error(core.NewGatewayError(http.StatusServiceUnavailable, "no eligible composite target"))
 	modelAttempts := 0
 	for _, model := range models {
 		if err := g.Ctx.Err(); err != nil {
@@ -99,7 +99,7 @@ func (r *SmartRouter) invokeDeterministic(g *core.GatewayContext, pipe *core.Pip
 		}
 		if modelAttempts >= compositeMaxModels {
 			core.ReleaseContext(child)
-			return &smartHTTPError{http.StatusServiceUnavailable, "composite model attempt budget exhausted"}
+			return core.NewGatewayError(http.StatusServiceUnavailable, "composite model attempt budget exhausted")
 		}
 		modelAttempts++
 		child.IsStream = req.Stream

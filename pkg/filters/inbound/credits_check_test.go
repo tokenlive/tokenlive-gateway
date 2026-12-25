@@ -39,12 +39,15 @@ func TestCreditsCheckFilter(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected err, got nil")
 		}
-		httpErr, ok := err.(*HTTPError)
-		if !ok {
-			t.Fatalf("expected *HTTPError, got %T", err)
+		var gwErr *core.GatewayError
+		if !errors.As(err, &gwErr) {
+			t.Fatalf("expected *core.GatewayError, got %T", err)
 		}
-		if httpErr.Code != http.StatusForbidden {
-			t.Errorf("expected 403 status, got %d", httpErr.Code)
+		if core.HTTPStatusCode(err) != http.StatusForbidden {
+			t.Errorf("expected 403 status, got %d", core.HTTPStatusCode(err))
+		}
+		if !core.ShouldBypassDegrade(err) {
+			t.Error("expected client rejection to bypass degrade")
 		}
 	})
 
@@ -89,12 +92,15 @@ func TestCreditsCheckFilter(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected err, got nil")
 		}
-		httpErr, ok := err.(*HTTPError)
-		if !ok {
-			t.Fatalf("expected *HTTPError, got %T", err)
+		var gwErr *core.GatewayError
+		if !errors.As(err, &gwErr) {
+			t.Fatalf("expected *core.GatewayError, got %T", err)
 		}
-		if httpErr.Code != http.StatusTooManyRequests {
-			t.Errorf("expected 429 status, got %d", httpErr.Code)
+		if core.HTTPStatusCode(err) != http.StatusTooManyRequests {
+			t.Errorf("expected 429 status, got %d", core.HTTPStatusCode(err))
+		}
+		if !core.ShouldBypassDegrade(err) {
+			t.Error("expected client rejection to bypass degrade")
 		}
 	})
 }

@@ -446,3 +446,132 @@ func TestHedgingWaitsForDialectValidation(t *testing.T) {
 		t.Fatal("secondary endpoint started before dialect validation finished")
 	}
 }
+
+type funcProvider struct {
+	fn func(*core.GatewayContext) error
+}
+
+func (p *funcProvider) Name() string                      { return "func" }
+func (p *funcProvider) Type() core.ProviderType           { return core.ProviderType("mock") }
+func (p *funcProvider) RequestTypes() []core.RequestType  { return []core.RequestType{core.RequestTypeChatCompletion} }
+func (p *funcProvider) HealthCheck(context.Context) error { return nil }
+func (p *funcProvider) ValidateConfig() error             { return nil }
+func (p *funcProvider) Invoke(g *core.GatewayContext) error {
+	return p.fn(g)
+}
+
+func TestHedgingLoserCancelDoesNotTripBreaker(t *testing.T) {
+	loserStarted := make(chan struct{})
+	loserDone := make(chan struct{})
+	provA := &funcProvider{fn: func(g *core.GatewayContext) error {
+		select {
+		case <-loserStarted:
+		case <-time.After(time.Second):
+			return errors.New("loser sub-call did not start")
+		}
+		g.ResponseWriter.WriteHeader(http.StatusOK)
+		_, _ = g.ResponseWriter.Write([]byte("data: A\n\n"))
+		g.ResponseWriter.(http.Flusher).Flush()
+		return nil
+	}}
+	provB := &funcProvider{fn: func(g *core.GatewayContext) error {
+		close(loserStarted)
+		defer close(loserDone)
+		<-g.Ctx.Done()
+		return g.Ctx.Err()
+	}}
+	epA := &core.Endpoint{ID: "ep-a", Provider: "prov-a", Model: "m", ProviderImpl: provA}
+	epB := &core.Endpoint{ID: "ep-b", Provider: "prov-b", Model: "m", ProviderImpl: provB}
+	cbManager := core.NewCircuitBreakerManager()
+	prepareObserverHalfOpen(t, cbManager, epB)
+
+	hi := NewHedgingInvoker(
+		&mockDiscovery{endpoints: []*core.Endpoint{epA, epB}},
+		nil,
+		map[string]core.LoadBalancer{"round_robin": &mockHedgingLoadBalancer{}},
+		cbManager,
+		newMockStateStore(),
+		zap.NewNop(),
+		nil,
+	)
+	g := core.AcquireContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+	defer core.ReleaseContext(g)
+	g.IsStream = true
+	g.Model = "m"
+	g.Policy = &policy.Policy{
+		InvocationPolicy: &policy.InvocationPolicy{
+			Type:        "hedging",
+			RetryPolicy: &policy.RetryPolicy{BaseMs: 10},
+		},
+		CircuitBreakPolicies: []*policy.CircuitBreakPolicy{{
+			Level: "ENDPOINT", SlidingWindowSize: 10, MinCallsThreshold: 1,
+			AllowedCallsInHalfOpenState: 2, WaitDurationInOpenState: 60000,
+			ErrorMessages: []string{"context canceled"},
+		}},
+	}
+	if err := hi.Invoke(g); err != nil {
+		t.Fatalf("Invoke failed: %v", err)
+	}
+	select {
+	case <-loserDone:
+	case <-time.After(time.Second):
+		t.Fatal("loser sub-call did not terminate")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if cbManager.GetState(epB.ID) == core.CircuitOpen {
+		t.Fatalf("hedge loser cancellation tripped breaker for %s", epB.ID)
+	}
+}
+
+func TestHedgingClientCancelReturnsDisconnectAndCopiesWinnerUsage(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	provA := &funcProvider{fn: func(g *core.GatewayContext) error {
+		g.ResponseWriter.WriteHeader(http.StatusOK)
+		_, _ = g.ResponseWriter.Write([]byte("data: partial\n\n"))
+		g.ResponseWriter.(http.Flusher).Flush()
+		g.MarkCommitted()
+		g.TransmittedChars = 7
+		g.InputTokens = 10
+		g.OutputTokens = 3
+		cancel()
+		time.Sleep(20 * time.Millisecond)
+		return nil
+	}}
+	provB := &funcProvider{fn: func(g *core.GatewayContext) error {
+		<-g.Ctx.Done()
+		return g.Ctx.Err()
+	}}
+	epA := &core.Endpoint{ID: "ep-a", Provider: "prov", Model: "m", ProviderImpl: provA}
+	epB := &core.Endpoint{ID: "ep-b", Provider: "prov", Model: "m", ProviderImpl: provB}
+
+	hi := NewHedgingInvoker(
+		&mockDiscovery{endpoints: []*core.Endpoint{epA, epB}},
+		nil,
+		map[string]core.LoadBalancer{"round_robin": &mockHedgingLoadBalancer{}},
+		core.NewCircuitBreakerManager(),
+		newMockStateStore(),
+		zap.NewNop(),
+		nil,
+	)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+	g := core.AcquireContext(httptest.NewRecorder(), req)
+	defer core.ReleaseContext(g)
+	g.IsStream = true
+	g.Model = "m"
+	g.Policy = &policy.Policy{
+		InvocationPolicy: &policy.InvocationPolicy{
+			Type:        "hedging",
+			RetryPolicy: &policy.RetryPolicy{BaseMs: 50},
+		},
+	}
+
+	err := hi.Invoke(g)
+	if !errors.Is(err, core.ErrClientDisconnected) {
+		t.Fatalf("got err=%v, want ErrClientDisconnected", err)
+	}
+	if !g.Delivery.Committed || g.TransmittedChars != 7 || g.InputTokens != 10 || g.OutputTokens != 3 {
+		t.Fatalf("winner usage/delivery lost on client cancel: delivery=%+v chars=%d in=%d out=%d", g.Delivery, g.TransmittedChars, g.InputTokens, g.OutputTokens)
+	}
+}

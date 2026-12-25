@@ -53,11 +53,11 @@ func (ci *testClusterInvoker) Invoke(gctx *GatewayContext) error {
 		eps = r.Route(gctx, eps)
 	}
 	if len(eps) == 0 {
-		return fmt.Errorf("no available endpoint")
+		return ErrNoAvailableEndpoint
 	}
 	selected := ci.lb.Select(gctx, eps)
 	if selected == nil {
-		return fmt.Errorf("no available endpoint")
+		return ErrNoAvailableEndpoint
 	}
 	return selected.Invoke(gctx)
 }
@@ -105,15 +105,6 @@ type testHTTPError struct {
 
 func (e *testHTTPError) Error() string { return e.message }
 func (e *testHTTPError) Code() int     { return e.code }
-
-// reflectHTTPError 模拟 filters.HTTPError：有 Code int 字段但无 Code() 方法
-// 用于测试 getErrorCode 的 reflect 路径
-type reflectHTTPError struct {
-	Code    int
-	Message string
-}
-
-func (e *reflectHTTPError) Error() string { return e.Message }
 
 // newTestEngine 创建用于测试的 Engine，手动设置 pipelines
 func newTestEngine(pipelines map[string]*Pipeline) *Engine {
@@ -738,34 +729,6 @@ func TestEngine_RegisterFilter(t *testing.T) {
 	_, ok = engine.getOutboundFilter("auth")
 	if ok {
 		t.Error("expected inbound filter to not be retrievable as outbound")
-	}
-}
-
-// ===== TestGetErrorCode =====
-
-func TestGetErrorCode(t *testing.T) {
-	logger, _ := zap.NewDevelopment()
-	engine := &Engine{logger: logger}
-
-	tests := []struct {
-		name string
-		err  error
-		want int
-	}{
-		{"http error with Code method", &testHTTPError{code: 401, message: "unauthorized"}, 401},
-		{"http error with Code field (reflect)", &reflectHTTPError{Code: 429, Message: "rate limited"}, 429},
-		{"no available endpoint", errors.New("no available endpoint"), http.StatusServiceUnavailable},
-		{"all fallback exhausted", errors.New("all fallback models exhausted"), http.StatusServiceUnavailable},
-		{"generic error", errors.New("something went wrong"), http.StatusInternalServerError},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := engine.getErrorCode(tt.err)
-			if got != tt.want {
-				t.Errorf("getErrorCode(%v) = %d, want %d", tt.err, got, tt.want)
-			}
-		})
 	}
 }
 
@@ -1917,8 +1880,8 @@ func TestInspectDynamicFallback(t *testing.T) {
 			invokerCalls[gctx.Model]++
 			if gctx.Model == "model-a" || gctx.Model == "model-b" {
 				gctx.UpstreamResponse = &http.Response{StatusCode: 502}
-				gctx.UpstreamError = fmt.Errorf("upstream error: status 502")
-				return fmt.Errorf("upstream error: status 502")
+				gctx.UpstreamError = NewUpstreamError(http.StatusBadGateway, nil, true)
+				return NewUpstreamError(http.StatusBadGateway, nil, true)
 			}
 			gctx.UpstreamResponse = &http.Response{StatusCode: 200}
 			return nil
@@ -2107,16 +2070,13 @@ func TestParseRequest_GeminiInteractionsLifecycle(t *testing.T) {
 }
 
 func TestErrorFormatter_GeminiInteractions(t *testing.T) {
-	formatter := ErrorFormatterForRequestType(RequestTypeGeminiInteractions)
-
-	formatted := formatter.Format(http.StatusNotFound, errors.New("interaction not found"))
-	raw, err := json.Marshal(formatted)
+	raw, err := EncodeErrorJSON(RequestTypeGeminiInteractions, http.StatusNotFound, errors.New("interaction not found"))
 	if err != nil {
-		t.Fatalf("marshal formatted error: %v", err)
+		t.Fatalf("encode formatted error: %v", err)
 	}
 	assert.JSONEq(t, `{"error":{"code":404,"message":"interaction not found","status":"NOT_FOUND"}}`, string(raw))
 
-	sse := formatter.FormatSSE(http.StatusInternalServerError, errors.New("boom"))
+	sse := FormatSSEError(RequestTypeGeminiInteractions, http.StatusInternalServerError, errors.New("boom"), StreamErrorMeta{})
 	assert.True(t, strings.HasPrefix(sse, "event: error\ndata: "))
 	assert.True(t, strings.HasSuffix(sse, "\n\n"))
 	dataLine := strings.TrimSuffix(strings.TrimPrefix(sse, "event: error\ndata: "), "\n\n")
@@ -2126,6 +2086,7 @@ func TestErrorFormatter_GeminiInteractions(t *testing.T) {
 	assert.Equal(t, "interaction not found", httpErr.Error())
 	assert.Equal(t, http.StatusNotFound, httpErr.Code())
 	assert.False(t, httpErr.Retryable())
+	assert.True(t, httpErr.ShouldBypassDegrade())
 }
 
 type mockAliasResolver struct {
@@ -2506,7 +2467,7 @@ func TestEngine_GeminiInteractions_ControlBindingAndOwnership(t *testing.T) {
 				name:        "upstream 500 keeps binding",
 				id:          "int_del_500",
 				status:      http.StatusInternalServerError,
-				invokeErr:   errors.New("upstream error: status 500"),
+				invokeErr:   NewUpstreamError(http.StatusInternalServerError, nil, true),
 				wantDeleted: false,
 			},
 		}

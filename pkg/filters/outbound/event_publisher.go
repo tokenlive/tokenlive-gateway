@@ -54,8 +54,9 @@ func (f *EventPublishFilter) OnResponse(gctx *core.GatewayContext) error {
 	}
 
 	// Publish asynchronously via publisher's buffered channel
+	pubCtx := gctx.DetachedContext()
 	for _, evt := range evts {
-		if err := f.publisher.Publish(gctx.Ctx, evt); err != nil {
+		if err := f.publisher.Publish(pubCtx, evt); err != nil {
 			f.logger.Warn("event publish failed",
 				zap.String("event_type", evt.EventType),
 				zap.Error(err),
@@ -111,7 +112,7 @@ func (f *EventPublishFilter) analyzeEvents(gctx *core.GatewayContext) []*events.
 		// Skip binding EndpointCode/Provider when caused by ErrNoAvailableEndpoint to avoid display confusion.
 		if gctx.Err == nil || !errors.Is(gctx.Err, core.ErrNoAvailableEndpoint) {
 			if f.discovery != nil && gctx.Model != "" {
-				if eps, err := f.discovery.List(gctx.Ctx, gctx.Model); err == nil && len(eps) > 0 {
+				if eps, err := f.discovery.List(gctx.DetachedContext(), gctx.Model); err == nil && len(eps) > 0 {
 					base.EndpointID = eps[0].ID
 					base.EndpointCode = eps[0].Code
 					base.ProviderName = eps[0].Provider

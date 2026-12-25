@@ -2,26 +2,26 @@ package core
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
-	"reflect"
-	"strings"
 )
 
 // writeError writes a JSON error response.
 func (e *Engine) writeError(w http.ResponseWriter, code int, err error, gctx *GatewayContext) {
 	if code == 0 {
+		code = HTTPStatusCode(err)
+	}
+	bypassDegrade := ShouldBypassDegrade(err)
+	if err != nil && bypassDegrade {
+		if c := HTTPStatusCode(err); c >= 400 && c < 600 {
+			code = c
+		}
+	}
+	if code == 0 || (err != nil && code == http.StatusOK) {
 		code = http.StatusInternalServerError
 	}
 
-	var dialectRejection ChatDialectError
-	var interactionRejection *InteractionHTTPError
-	if errors.As(err, &dialectRejection) {
-		code = dialectRejection.Code()
-	} else if errors.As(err, &interactionRejection) {
-		code = interactionRejection.Code()
-	} else if gctx != nil && gctx.Policy != nil && len(gctx.Policy.CircuitBreakPolicies) > 0 {
+	if !bypassDegrade && gctx != nil && gctx.Policy != nil && len(gctx.Policy.CircuitBreakPolicies) > 0 {
 		// Dynamic circuit breaker degrade response config.
 		degrade := gctx.Policy.CircuitBreakPolicies[0].DegradeConfig
 		if degrade != nil && degrade.ResponseBody != "" {
@@ -40,11 +40,15 @@ func (e *Engine) writeError(w http.ResponseWriter, code int, err error, gctx *Ga
 	if gctx != nil {
 		rt = gctx.RequestType
 	}
-	formatter := ErrorFormatterForRequestType(rt)
+	data, marshalErr := EncodeErrorJSON(rt, code, err)
+	if marshalErr != nil {
+		data = []byte(`{"error":{"message":"internal error","type":"gateway_error","code":500}}`)
+		code = http.StatusInternalServerError
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(formatter.Format(code, err))
+	_, _ = w.Write(data)
 }
 
 // writeJSON writes a JSON response, forcing Content-Length header for transfer integrity.
@@ -83,57 +87,6 @@ func (e *Engine) writeNonStreamResponse(w http.ResponseWriter, gctx *GatewayCont
 		if len(gctx.UpstreamBody) > 0 {
 			_, _ = w.Write(gctx.UpstreamBody)
 		}
-	}
-}
-
-// getErrorCode extracts the HTTP status code from an error.
-func (e *Engine) getErrorCode(err error) int {
-	// 1. Check if error implements Code() int method (interface assertion, unwrapping chains)
-	type codeGetter interface {
-		Code() int
-	}
-	var cg codeGetter
-	if errors.As(err, &cg) {
-		code := cg.Code()
-		if code >= 400 && code < 600 {
-			return code
-		}
-	}
-
-	// 2. Use reflect to check if error has a Code int field (e.g. filters.HTTPError)
-	v := reflect.ValueOf(err)
-	if v.Kind() == reflect.Ptr {
-		v = v.Elem()
-	}
-	if v.Kind() == reflect.Struct {
-		codeField := v.FieldByName("Code")
-		if codeField.IsValid() && codeField.Kind() == reflect.Int {
-			code := int(codeField.Int())
-			if code >= 400 && code < 600 {
-				return code
-			}
-		}
-	}
-
-	// 3. Check common error types directly
-	errMsg := err.Error()
-	switch {
-	case strings.Contains(errMsg, "upstream error: status "):
-		var code int
-		if _, scanErr := fmt.Sscanf(errMsg, "upstream error: status %d", &code); scanErr == nil {
-			if code >= 400 && code < 600 {
-				return code
-			}
-		}
-		return http.StatusInternalServerError
-	case strings.Contains(errMsg, "no available endpoint"):
-		return http.StatusServiceUnavailable
-	case strings.Contains(errMsg, "all fallback"):
-		return http.StatusServiceUnavailable
-	case strings.Contains(errMsg, "no pipeline"):
-		return http.StatusInternalServerError
-	default:
-		return http.StatusInternalServerError
 	}
 }
 

@@ -306,3 +306,37 @@ func TestMetricsFilter_TTFTAndTenantDyeing(t *testing.T) {
 		t.Error("expected to find metric with tenant='others' for regular non-dyed telemetry")
 	}
 }
+
+func TestMetricsFilter_RecordsMetricsWithCanceledContext(t *testing.T) {
+	f, reg := newTestMetricsFilterHelper(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	gctx := &core.GatewayContext{
+		Ctx:              ctx,
+		Model:            "gpt-4",
+		StartTime:        time.Now().Add(-50 * time.Millisecond),
+		SelectedEndpoint: &core.Endpoint{Provider: "openai", ID: "ep-1"},
+		InputTokens:      12,
+		OutputTokens:     8,
+		Cost:             0.5,
+		Err:              core.ErrClientDisconnected,
+	}
+	if err := f.OnResponse(gctx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("failed to gather metrics: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, mf := range mfs {
+		seen[mf.GetName()] = true
+	}
+	for _, name := range []string{"gateway_request_total", "gateway_request_duration_seconds", "gateway_tokens_total", "gateway_cost_total"} {
+		if !seen[name] {
+			t.Errorf("expected metric %s to be recorded despite canceled gctx.Ctx", name)
+		}
+	}
+}

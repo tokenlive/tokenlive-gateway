@@ -19,6 +19,21 @@ func (e *HTTPError) Error() string {
 	return e.Message
 }
 
+func (e *HTTPError) HTTPStatus() int {
+	if e == nil {
+		return 0
+	}
+	return e.Code
+}
+
+func (e *HTTPError) Retryable() bool {
+	return false
+}
+
+func (e *HTTPError) ShouldBypassDegrade() bool {
+	return true
+}
+
 func float64Ptr(v float64) *float64 {
 	return &v
 }

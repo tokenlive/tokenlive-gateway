@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/tokenlive/tokenlive-gateway/pkg/core"
-	"github.com/tokenlive/tokenlive-gateway/pkg/limiter"
 	"github.com/tokenlive/tokenlive-gateway/pkg/policy"
 	"github.com/tokenlive/tokenlive-gateway/pkg/store"
 )
@@ -27,17 +26,6 @@ func newTestGatewayContext(method, path string, headers map[string]string) *core
 		Ctx:     context.Background(),
 		Request: req,
 	}
-}
-
-// getHTTPErrorCode 从 error 中提取 HTTPError 的状态码
-func getHTTPErrorCode(err error) int {
-	if httpErr, ok := err.(*HTTPError); ok {
-		return httpErr.Code
-	}
-	if limitErr, ok := err.(*limiter.HTTPError); ok {
-		return limitErr.Code
-	}
-	return 0
 }
 
 // ---------- AuthFilter 测试 ----------
@@ -74,8 +62,8 @@ func TestAuthFilter_Unauthorized(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for unauthorized model")
 	}
-	if getHTTPErrorCode(err) != http.StatusForbidden {
-		t.Errorf("expected status 403 Forbidden, got %d", getHTTPErrorCode(err))
+	if core.HTTPStatusCode(err) != http.StatusForbidden {
+		t.Errorf("expected status 403 Forbidden, got %d", core.HTTPStatusCode(err))
 	}
 }
 
@@ -91,8 +79,8 @@ func TestAuthFilter_MissingUser(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for missing user")
 	}
-	if getHTTPErrorCode(err) != http.StatusUnauthorized {
-		t.Errorf("expected status 401 Unauthorized, got %d", getHTTPErrorCode(err))
+	if core.HTTPStatusCode(err) != http.StatusUnauthorized {
+		t.Errorf("expected status 401 Unauthorized, got %d", core.HTTPStatusCode(err))
 	}
 }
 
@@ -109,8 +97,8 @@ func TestAuthFilter_MissingPolicy(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for missing policy")
 	}
-	if getHTTPErrorCode(err) != http.StatusForbidden {
-		t.Errorf("expected status 403 Forbidden, got %d", getHTTPErrorCode(err))
+	if core.HTTPStatusCode(err) != http.StatusForbidden {
+		t.Errorf("expected status 403 Forbidden, got %d", core.HTTPStatusCode(err))
 	}
 }
 
@@ -154,8 +142,8 @@ func TestValidateFilter_UnknownModel(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for unknown model")
 	}
-	if getHTTPErrorCode(err) != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, getHTTPErrorCode(err))
+	if core.HTTPStatusCode(err) != http.StatusBadRequest {
+		t.Errorf("expected status %d, got %d", http.StatusBadRequest, core.HTTPStatusCode(err))
 	}
 	if !strings.Contains(err.Error(), "unknown model: unknown-model") {
 		t.Errorf("expected 'unknown model: unknown-model' in error, got '%s'", err.Error())
@@ -175,8 +163,8 @@ func TestValidateFilter_EmptyModel(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for empty model")
 	}
-	if getHTTPErrorCode(err) != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, getHTTPErrorCode(err))
+	if core.HTTPStatusCode(err) != http.StatusBadRequest {
+		t.Errorf("expected status %d, got %d", http.StatusBadRequest, core.HTTPStatusCode(err))
 	}
 	if !strings.Contains(err.Error(), "model is required") {
 		t.Errorf("expected 'model is required' in error, got '%s'", err.Error())
@@ -319,8 +307,8 @@ func TestRateLimitFilter_Exceeded(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected rate limit exceeded error")
 	}
-	if getHTTPErrorCode(err) != http.StatusTooManyRequests {
-		t.Errorf("expected status 429, got %d", getHTTPErrorCode(err))
+	if core.HTTPStatusCode(err) != http.StatusTooManyRequests {
+		t.Errorf("expected status 429, got %d", core.HTTPStatusCode(err))
 	}
 }
 
@@ -331,15 +319,6 @@ func TestRateLimitFilter_NameAndOrder(t *testing.T) {
 	}
 	if f.Order() != 20 {
 		t.Errorf("expected order 20, got %d", f.Order())
-	}
-}
-
-// ---------- HTTPError 测试 ----------
-
-func TestHTTPError_ErrorString(t *testing.T) {
-	err := &HTTPError{Code: 401, Message: "unauthorized"}
-	if err.Error() != "unauthorized" {
-		t.Errorf("expected 'unauthorized', got '%s'", err.Error())
 	}
 }
 
@@ -386,8 +365,8 @@ func TestCreditsCheckFilter_SkipsInteractionsControlOps(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected 429 error on create with zero credits")
 		}
-		if getHTTPErrorCode(err) != http.StatusTooManyRequests {
-			t.Fatalf("expected status 429, got %d (%v)", getHTTPErrorCode(err), err)
+		if core.HTTPStatusCode(err) != http.StatusTooManyRequests {
+			t.Fatalf("expected status 429, got %d (%v)", core.HTTPStatusCode(err), err)
 		}
 		if checker.calls != 1 {
 			t.Fatalf("expected CheckCredits called once, got %d", checker.calls)

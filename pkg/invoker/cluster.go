@@ -136,7 +136,22 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 			} else {
 				backoff = ci.retryStrategy.CalcBackoff(attempt - 1)
 			}
-			time.Sleep(backoff)
+			if backoff > 0 {
+				timer := time.NewTimer(backoff)
+				select {
+				case <-timer.C:
+				case <-gctx.Ctx.Done():
+					timer.Stop()
+					if gctx.IsClientCanceled() {
+						return fmt.Errorf("%w: %w", core.ErrClientDisconnected, gctx.Request.Context().Err())
+					}
+					return gctx.Ctx.Err()
+				}
+			}
+		}
+
+		if gctx.IsClientCanceled() {
+			return fmt.Errorf("%w: %w", core.ErrClientDisconnected, gctx.Request.Context().Err())
 		}
 
 		gctx.ResetAttempt()
@@ -148,6 +163,9 @@ func (ci *ClusterInvoker) Invoke(gctx *core.GatewayContext) error {
 		// Discovery
 		endpoints, err := ci.discovery.List(gctx.Ctx, gctx.Model)
 		if err != nil {
+			if gctx.IsClientCanceled() {
+				return fmt.Errorf("%w: %w", core.ErrClientDisconnected, err)
+			}
 			if errors.Is(err, core.ErrNoAvailableEndpoint) {
 				if gctx != nil && gctx.PinEndpointRequired && hasPhysicalCall && lastErr != nil {
 					break

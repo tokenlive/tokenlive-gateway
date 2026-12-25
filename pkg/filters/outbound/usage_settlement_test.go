@@ -244,3 +244,57 @@ func TestBackfillStreamUsage_SkipsBackgroundInteraction(t *testing.T) {
 		t.Fatalf("expected no input_token_estimated tag, got %q", g.Tags["input_token_estimated"])
 	}
 }
+
+func TestTokenSettlement_UpstreamFailureRefundsBothLegacyAndReservationLimits(t *testing.T) {
+	for _, reserved := range []bool{false, true} {
+		mode := "legacy"
+		if reserved {
+			mode = "reservation"
+		}
+		t.Run(mode, func(t *testing.T) {
+			g := &core.GatewayContext{
+				Ctx: context.Background(), Err: errors.New("upstream stream aborted"),
+				UserID: "user", APIKey: "test-api-key", Model: "model",
+				IsStream: true, RawBody: []byte("12345678901234567890"), TransmittedChars: 10,
+				TrackLimitReservations: reserved,
+				Policy: &policy.Policy{
+					Billing: &policy.BillingPolicy{InputPrice: 2000, OutputPrice: 4000, CachedPrice: 200, CacheCreationPrice: 2500},
+				},
+			}
+			g.MergeUsage(usage.Tokens{InputTokens: 20, OutputTokens: 7, CachedTokens: 8, CacheCreationTokens: 4})
+			for _, kind := range []string{"token", "cost"} {
+				g.Policy.LimitPolicies = append(g.Policy.LimitPolicies, &policy.LimitPolicy{
+					Name: kind, Type: kind,
+					SlidingWindows: []*policy.SlidingWindow{{Threshold: 10000, TimeWindowInMs: 60000}},
+				})
+			}
+			if reserved {
+				g.LimitReservations = []core.LimitReservation{
+					{Key: "user:model:token:1m0s", Type: "token", Estimated: 12, Window: time.Minute},
+					{Key: "user:model:cost:1m0s", Type: "cost", Estimated: 28, Window: time.Minute},
+				}
+			}
+			ss := &observedSettlementStore{samples: make(chan settlementSample, 2)}
+			credits := &observedCreditsDeductor{gctx: g}
+			if err := NewTokenSettlementFilter(ss, credits, nil).OnResponse(g); err != nil {
+				t.Fatal(err)
+			}
+			if credits.calls != 0 || g.Cost != 0 {
+				t.Fatalf("non-billable failure must not debit credits or set Cost: calls=%d cost=%g", credits.calls, g.Cost)
+			}
+			if len(ss.incrCalls) != 0 {
+				t.Fatalf("non-billable failure must not charge extra limits: incr=%v", ss.incrCalls)
+			}
+			wantTokenRefund, wantCostRefund := int64(7), int64(18) // RawBody 20/4=5 input + EMA 2 output => 7 tokens; (5*2000 + 2*4000)/1000 = 18 li
+			if reserved {
+				wantTokenRefund, wantCostRefund = 12, 28
+			}
+			if ss.refundCalls["user:model:token:1m0s"] != wantTokenRefund || ss.refundCalls["user:model:cost:1m0s"] != wantCostRefund {
+				t.Fatalf("refunds = %v, want token=%d cost=%d", ss.refundCalls, wantTokenRefund, wantCostRefund)
+			}
+			if len(ss.samples) != 0 {
+				t.Fatal("non-billable failure must not update output EMA")
+			}
+		})
+	}
+}

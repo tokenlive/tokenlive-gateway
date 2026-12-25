@@ -32,8 +32,8 @@ func TestValidateFilter_MissingMessages(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for missing messages")
 	}
-	if getHTTPErrorCode(err) != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, getHTTPErrorCode(err))
+	if core.HTTPStatusCode(err) != http.StatusBadRequest {
+		t.Errorf("expected status %d, got %d", http.StatusBadRequest, core.HTTPStatusCode(err))
 	}
 	if !strings.Contains(err.Error(), "messages") {
 		t.Errorf("expected 'messages' in error, got '%s'", err.Error())
@@ -57,8 +57,8 @@ func TestValidateFilter_EmptyMessages(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for empty messages")
 	}
-	if getHTTPErrorCode(err) != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, getHTTPErrorCode(err))
+	if core.HTTPStatusCode(err) != http.StatusBadRequest {
+		t.Errorf("expected status %d, got %d", http.StatusBadRequest, core.HTTPStatusCode(err))
 	}
 	if !strings.Contains(err.Error(), "messages") {
 		t.Errorf("expected 'messages' in error, got '%s'", err.Error())
@@ -101,8 +101,8 @@ func TestValidateFilter_Messages_MissingMaxTokens(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for missing max_tokens")
 	}
-	if getHTTPErrorCode(err) != http.StatusBadRequest {
-		t.Errorf("expected 400, got %d", getHTTPErrorCode(err))
+	if core.HTTPStatusCode(err) != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", core.HTTPStatusCode(err))
 	}
 	if !strings.Contains(err.Error(), "max_tokens is required") {
 		t.Errorf("expected 'max_tokens is required', got '%s'", err.Error())
@@ -126,8 +126,8 @@ func TestValidateFilter_Messages_MaxTokensZero(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for max_tokens=0")
 	}
-	if getHTTPErrorCode(err) != http.StatusBadRequest {
-		t.Errorf("expected 400, got %d", getHTTPErrorCode(err))
+	if core.HTTPStatusCode(err) != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", core.HTTPStatusCode(err))
 	}
 	if !strings.Contains(err.Error(), "must be positive") {
 		t.Errorf("expected 'must be positive', got '%s'", err.Error())
@@ -151,8 +151,8 @@ func TestValidateFilter_Messages_MissingMessages(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for missing messages")
 	}
-	if getHTTPErrorCode(err) != http.StatusBadRequest {
-		t.Errorf("expected 400, got %d", getHTTPErrorCode(err))
+	if core.HTTPStatusCode(err) != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", core.HTTPStatusCode(err))
 	}
 	if !strings.Contains(err.Error(), "messages") {
 		t.Errorf("expected 'messages' in error, got '%s'", err.Error())
@@ -248,8 +248,8 @@ func TestValidateFilter_GeminiGenerateContent(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected error containing %q", tt.wantErr)
 			}
-			if getHTTPErrorCode(err) != http.StatusBadRequest {
-				t.Fatalf("expected status 400, got %d", getHTTPErrorCode(err))
+			if core.HTTPStatusCode(err) != http.StatusBadRequest {
+				t.Fatalf("expected status 400, got %d", core.HTTPStatusCode(err))
 			}
 			if !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("expected error containing %q, got %q", tt.wantErr, err.Error())
@@ -278,8 +278,8 @@ func TestValidateFilter_GeminiInteractions(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for agent request without model")
 		}
-		if getHTTPErrorCode(err) != http.StatusBadRequest {
-			t.Fatalf("expected status 400, got %d", getHTTPErrorCode(err))
+		if core.HTTPStatusCode(err) != http.StatusBadRequest {
+			t.Fatalf("expected status 400, got %d", core.HTTPStatusCode(err))
 		}
 		if !strings.Contains(strings.ToLower(err.Error()), "agent") || !strings.Contains(strings.ToLower(err.Error()), "not supported") {
 			t.Fatalf("expected explicit agent unsupported message, got %q", err.Error())
@@ -354,8 +354,8 @@ func TestValidateFilter_GeminiInteractions(t *testing.T) {
 				if err == nil {
 					t.Fatal("expected validation error, got nil")
 				}
-				if getHTTPErrorCode(err) != http.StatusBadRequest {
-					t.Fatalf("expected status 400, got %d", getHTTPErrorCode(err))
+				if core.HTTPStatusCode(err) != http.StatusBadRequest {
+					t.Fatalf("expected status 400, got %d", core.HTTPStatusCode(err))
 				}
 				return
 			}
@@ -389,8 +389,8 @@ func TestValidateFilter_GeminiInteractions(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected error for empty InteractionID")
 			}
-			if getHTTPErrorCode(err) != http.StatusBadRequest {
-				t.Fatalf("expected status 400, got %d", getHTTPErrorCode(err))
+			if core.HTTPStatusCode(err) != http.StatusBadRequest {
+				t.Fatalf("expected status 400, got %d", core.HTTPStatusCode(err))
 			}
 		})
 	}

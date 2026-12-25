@@ -156,11 +156,12 @@ func ContentLength(protocol string, data string) int {
 	case "anthropic":
 		var payload struct {
 			Delta *struct {
-				Text string `json:"text"`
+				Text     string `json:"text"`
+				Thinking string `json:"thinking"`
 			} `json:"delta"`
 		}
 		if err := json.Unmarshal([]byte(data), &payload); err == nil && payload.Delta != nil {
-			return len(payload.Delta.Text)
+			return len(payload.Delta.Text) + len(payload.Delta.Thinking)
 		}
 	case "gemini":
 		var payload struct {
@@ -173,8 +174,9 @@ func ContentLength(protocol string, data string) int {
 			} `json:"candidates"`
 			EventType string `json:"event_type"`
 			Delta     *struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
+				Type    string `json:"type"`
+				Text    string `json:"text"`
+				Thought string `json:"thought"`
 			} `json:"delta"`
 		}
 		if err := json.Unmarshal([]byte(data), &payload); err == nil {
@@ -187,22 +189,33 @@ func ContentLength(protocol string, data string) int {
 			if total > 0 {
 				return total
 			}
-			if payload.Delta != nil && payload.Delta.Text != "" {
-				return len(payload.Delta.Text)
+			if payload.Delta != nil {
+				return len(payload.Delta.Text) + len(payload.Delta.Thought)
 			}
 		}
 	default: // OpenAI Chat Completions and native Responses
 		var payload struct {
 			Choices []struct {
 				Delta struct {
-					Content string `json:"content"`
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
+					Thinking         string `json:"thinking"`
 				} `json:"delta"`
 			} `json:"choices"`
 			Delta json.RawMessage `json:"delta"`
 		}
 		if err := json.Unmarshal([]byte(data), &payload); err == nil {
 			if len(payload.Choices) > 0 {
-				return len(payload.Choices[0].Delta.Content)
+				d := payload.Choices[0].Delta
+				reasoning := d.ReasoningContent
+				if reasoning == "" {
+					reasoning = d.Reasoning
+				}
+				if reasoning == "" {
+					reasoning = d.Thinking
+				}
+				return len(d.Content) + len(reasoning)
 			}
 			if len(payload.Delta) > 0 && payload.Delta[0] == '"' {
 				var text string

@@ -56,7 +56,7 @@ func NewSmartRouterWithAccounting(source SmartConfigSource, validator inbound.Mo
 func (r *SmartRouter) Prepare(g *core.GatewayContext) error {
 	cfg, err := r.source.GetSmartRouting(g.Ctx, g.Model)
 	if err != nil {
-		return &smartHTTPError{http.StatusServiceUnavailable, "smart routing configuration unavailable"}
+		return core.NewGatewayError(http.StatusServiceUnavailable, "smart routing configuration unavailable")
 	}
 	if cfg == nil {
 		return nil
@@ -64,7 +64,7 @@ func (r *SmartRouter) Prepare(g *core.GatewayContext) error {
 	cfg = cfg.Clone()
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(g.Model); err != nil {
-		return &smartHTTPError{http.StatusServiceUnavailable, "invalid smart routing configuration"}
+		return core.NewGatewayError(http.StatusServiceUnavailable, "invalid smart routing configuration")
 	}
 	if _, err := parseSmartTextRequest(g.RequestType, g.RawBody, cfg.RoutingMode() != "difficulty"); err != nil {
 		return err
@@ -120,12 +120,12 @@ func (r *SmartRouter) Invoke(g *core.GatewayContext, pipe *core.Pipeline) (bool,
 		record.Score = &score
 		start = smartRangeIndex(cfg.Ranges, score)
 		if start < 0 {
-			return true, &smartHTTPError{http.StatusServiceUnavailable, "invalid smart routing partition"}
+			return true, core.NewGatewayError(http.StatusServiceUnavailable, "invalid smart routing partition")
 		}
 		record.MatchedModel = cfg.Ranges[start].Model
 	}
 	seen := make(map[string]bool)
-	lastErr := error(&smartHTTPError{http.StatusServiceUnavailable, "no available smart routing target"})
+	lastErr := error(core.NewGatewayError(http.StatusServiceUnavailable, "no available smart routing target"))
 	step := 1
 	if judgeErr != nil {
 		step = -1
@@ -257,17 +257,17 @@ func (r *SmartRouter) newChild(parent *core.GatewayContext, model string, body [
 	}
 	valid, err := r.validator.ValidateModel(parent.Ctx, model, tenant, parent.UserID)
 	if err != nil || !valid {
-		return nil, "target_not_authorized", &smartHTTPError{http.StatusForbidden, "smart routing target unavailable or not authorized"}
+		return nil, "target_not_authorized", core.NewClientError(http.StatusForbidden, "smart routing target unavailable or not authorized")
 	}
 	nested, err := r.source.GetSmartRouting(parent.Ctx, model)
 	if err != nil || nested != nil {
-		return nil, "invalid_target", &smartHTTPError{http.StatusServiceUnavailable, "smart target must be an ordinary model"}
+		return nil, "invalid_target", core.NewGatewayError(http.StatusServiceUnavailable, "smart target must be an ordinary model")
 	}
 	p := &policy.Policy{}
 	if r.policies != nil {
 		p, err = r.policies.GetPolicy(parent.Ctx, parent.Tenant, parent.UserID, model)
 		if err != nil || p == nil {
-			return nil, "target_policy_unavailable", &smartHTTPError{http.StatusForbidden, "smart routing target policy unavailable"}
+			return nil, "target_policy_unavailable", core.NewClientError(http.StatusForbidden, "smart routing target policy unavailable")
 		}
 	}
 	endpoints, err := r.discovery.List(parent.Ctx, model)
@@ -275,7 +275,7 @@ func (r *SmartRouter) newChild(parent *core.GatewayContext, model string, body [
 		if req.StrictCapabilities && !core.CanFallbackModel(&core.GatewayContext{Policy: p}, core.ErrNoAvailableEndpoint) {
 			return nil, "affinity_no_degrade", core.ErrFatalNoAvailableEndpoint
 		}
-		return nil, "target_unavailable", &smartHTTPError{http.StatusServiceUnavailable, "smart routing target unavailable"}
+		return nil, "target_unavailable", core.NewGatewayError(http.StatusServiceUnavailable, "smart routing target unavailable")
 	}
 	compatible := false
 	for _, ep := range endpoints {
@@ -288,7 +288,7 @@ func (r *SmartRouter) newChild(parent *core.GatewayContext, model string, body [
 		if req.StrictCapabilities && !core.CanFallbackModel(&core.GatewayContext{Policy: p}, core.ErrNoAvailableEndpoint) {
 			return nil, "affinity_no_degrade", core.ErrFatalNoAvailableEndpoint
 		}
-		return nil, "target_incompatible", &smartHTTPError{http.StatusServiceUnavailable, "no compatible smart routing endpoint"}
+		return nil, "target_incompatible", core.NewGatewayError(http.StatusServiceUnavailable, "no compatible smart routing endpoint")
 	}
 	// The policy service owns its snapshot; only mutate our shallow outer copy.
 	ownedPolicy := *p
